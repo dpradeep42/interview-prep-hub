@@ -1,0 +1,1128 @@
+[
+  {
+    "id": "ms-001",
+    "topicId": "microservices",
+    "title": "What a microservice actually owns",
+    "prompt": "What do you mean by a microservice, and which responsibilities must stay inside one service instead of being shared with its callers?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "microservices",
+      "boundaries",
+      "ownership"
+    ],
+    "spokenAnswer": "A microservice is a separately deployable process that owns one business capability and the data for that capability. Callers use its contract, an HTTP or gRPC API or an event, and they never read or write its tables. If two services must ship on the same day because they share a schema, they are one system with a network in the middle. I would keep a modular monolith until a boundary has its own scaling, compliance, or release cadence.",
+    "explanation": "The useful test is independent change. A service boundary follows a business capability such as pricing, inventory, or payments, not a technical layer such as \"the data access service.\" Inside the boundary the team can change tables, rules, and deployment schedule without asking every caller to redeploy. Outside it, the only supported interactions are versioned operations and events.\n\nOwnership of data is part of the definition. If the order service sums a total by joining the pricing tables, pricing is not a separate service. It is a library that happens to live in another process. That join also means a lock, a migration, or a slow query in pricing takes orders down with it.\n\n\"Small\" is not the goal. A service that is tiny but chatty, sharing a database and a release train, adds failure modes without adding independence. Start with modules and clear interfaces inside one deployable. Split when a module needs to scale differently, is owned by another team, or has a compliance reason to move on its own.",
+    "followUps": [
+      "How small should a microservice be? — Size it by one capability and one data owner, not by lines of code or a target count of repositories.",
+      "Can two services share a library? — Share pure contracts or helpers. Do not share a database model or a business-rule assembly that forces lockstep releases.",
+      "What is a bounded context here? — It is the language and the rules of one capability. The service boundary should match that context, not a technical tier."
+    ]
+  },
+  {
+    "id": "ms-002",
+    "topicId": "microservices",
+    "title": "Synchronous calls versus messages",
+    "prompt": "When the order service needs a decision from pricing before it can respond to the shopper, what kind of call is that, and when would you use a message instead?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "microservices",
+      "synchronous",
+      "messaging"
+    ],
+    "spokenAnswer": "That is a synchronous call. The order service sends a request, usually HTTP or gRPC, and waits for pricing to answer before it can return a quote to the shopper. Both sides are coupled in time: if pricing is slow or down, the shopper waits or gets an error. I use a message when the caller does not need the result on this request, such as \"order placed, now email and bill.\" The broker holds the work, and the consumer handles it on its own pace.",
+    "explanation": "Synchronous communication means the caller blocks a request path on the callee. On the wire that is a request and a response: HTTP with JSON, or gRPC on HTTP/2. The order service cannot finish the shopper's request until pricing returns or the attempt times out. Availability of the user-facing API becomes the product of both services, plus the network between them.\n\nAsynchronous communication means the caller records the fact and moves on. A broker such as Azure Service Bus, RabbitMQ, or Kafka stores the message. Billing and email consume it later. The shopper can get \"order accepted\" even if email is down. You pay for that with eventual consistency: the receipt is not there yet, and the consumer must tolerate duplicates.\n\n A common design uses both. The shopper's quote is synchronous because the UI needs a number now. \"Order placed\" is a message because payment capture, warehouse allocation, and email can proceed after the response. Do not hide a required answer behind a queue and then have the API poll for it. That is still synchronous, only slower.",
+    "followUps": [
+      "What fails if pricing is down during a synchronous quote? — The quote call fails or hits its timeout, and the shopper sees an error unless you have a cached price or a deliberate fallback.",
+      "Why not make every hop a message? — The user is still waiting. A chain of queues plus polling adds latency and does not remove the need for a result on this request.",
+      "What does the caller owe an async consumer? — A durable publish, a stable contract, and an idempotency key so a redelivered message does not do the work twice."
+    ]
+  },
+  {
+    "id": "ms-003",
+    "topicId": "microservices",
+    "title": "When a split is worth the network",
+    "prompt": "A team of eight ships a modular monolith once a week and it meets its latency target. What would have to change before you argue for splitting it into separately deployed services?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "microservices",
+      "monolith",
+      "architecture"
+    ],
+    "spokenAnswer": "I would not split it just to look modern. I would split a module when it has a separate reason to change or scale: another team needs to ship it daily, a spike in search traffic should not scale checkout, or a compliance boundary must be isolated. Until then a modular monolith keeps transactions, refactoring, and debugging in one process. The cost of a split is partial failure, timeouts, tracing, and data you can no longer join.",
+    "explanation": "A modular monolith is one deployable with hard module boundaries: pricing code cannot reference inventory internals, and each module owns its schema inside the same database or at least its own DbContext. You still get one transaction and one debugger. For eight people and a weekly release, that is usually the faster architecture.\n\nMove a module out only when the monolith is blocking a real constraint. Examples: search traffic is 50 times checkout and you are scaling the whole site for it; a partner team needs a different release cadence; a regulated slice must be audited and deployed apart from the marketing site. \"We might need that later\" is not a constraint. Premature services freeze the wrong boundaries and make every feature a distributed systems problem.\n\nIf you do split, take one capability, give it a private schema, put a gateway or facade in front, and leave the rest alone. That is a strangler step, not a rewrite. Keep the ability to deploy the new service without deploying the old one, or you have added operational cost without independence.",
+    "followUps": [
+      "What is a distributed monolith? — Services that must deploy together, share tables, or call each other in a mandatory chain. You get the network tax without independent releases.",
+      "How do modules stay honest inside one process? — Internals are not public, there is no cross-module table access, and a dependency test fails the build if a module reaches around its interface.",
+      "Does scale always force a split? — Scale the hot module first if the host allows it. Split when the hot path has a different resource profile from the rest and you cannot scale them together cheaply."
+    ]
+  },
+  {
+    "id": "ms-004",
+    "topicId": "microservices",
+    "title": "How a typed client places the call",
+    "prompt": "Describe what happens inside a .NET 8 or .NET 9 process when the order service uses a typed client and IHttpClientFactory to call the pricing service over HTTP.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "http-client",
+      "typed-clients",
+      "ihttpclientfactory"
+    ],
+    "spokenAnswer": "The order code calls a method on PricingClient. That class receives an HttpClient from IHttpClientFactory, already pointed at the pricing base address. GetAsync or SendAsync builds an HTTP request, runs delegating handlers such as the resilience handler, then SocketsHttpHandler takes a pooled connection or opens one. Pricing returns a status and a body. The typed client checks the status and deserializes JSON. The factory, not the caller, decides when the handler and its connections are recycled.",
+    "explanation": "IHttpClientFactory is the registry. AddHttpClient of PricingClient registers a typed client as a transient consumer of a pooled HttpMessageHandler. You inject PricingClient into a scoped or transient service. You do not construct HttpClient with new inside the request, and you do not stash one static HttpClient with no recycle plan.\n\nOn a call, the typed method creates an HttpRequestMessage. Delegating handlers run outside-in: logging, an idempotency header, then a Polly resilience pipeline if you added one. The primary handler is SocketsHttpHandler. It reuses a connection from the pool when the host, port, and scheme match, which avoids a TCP and TLS handshake on every quote. The response comes back up the same handler chain, and ReadFromJsonAsync materializes the DTO.\n\nTwo clocks matter even at this basic level. HttpClient.Timeout defaults to 100 seconds and aborts the send. The caller's CancellationToken aborts it sooner when the incoming request is cancelled. Pass that token into SendAsync. The factory's handler lifetime, two minutes by default, is what lets a later call see a new pricing IP after a deploy. A handler you new up once and keep forever will not.",
+    "followUps": [
+      "Why is new HttpClient on every request a problem? — Each one opens sockets that sit in TIME_WAIT, and under load you exhaust ephemeral ports even though CPU looks fine.",
+      "Why not one static HttpClient for the process lifetime? — It hides stale DNS. After pricing moves to new pods, the static handler can keep sending to old addresses.",
+      "Can a singleton service take a typed client in its constructor? — No. The typed client is transient. A singleton would capture one handler. Inject a factory or keep the caller scoped."
+    ]
+  },
+  {
+    "id": "ms-005",
+    "topicId": "microservices",
+    "title": "Liveness versus readiness",
+    "prompt": "Kubernetes is probing your ASP.NET Core service. What is the difference between a liveness check and a readiness check, and what should each one look at?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "health-checks",
+      "kubernetes",
+      "readiness"
+    ],
+    "spokenAnswer": "Liveness answers \"is this process alive?\" If it fails, the orchestrator kills and restarts the pod. It should be a cheap in-process check, not a call to the database or another service. Readiness answers \"should this pod receive traffic?\" If it fails, the pod stays up but leaves the load balancer. Readiness can check a required dependency, a warm cache, or the fact that we are shutting down. Mixing them up either restarts healthy pods or sends users to pods that cannot work.",
+    "explanation": "ASP.NET Core splits this with tagged health checks. Map one endpoint such as /health/live that only runs checks tagged live: the process can schedule work and is not deadlocked. Map /health/ready for checks tagged ready: the database responds, migrations have finished, and IHostApplicationLifetime is not stopping. A startup probe covers a slow boot so liveness does not kill the pod during the first EF migration or a large cache load.\n\nThe failure modes are different, so the actions are different. A deadlocked process will not recover by leaving it in the rotation; restart it. A down database will not recover because you restart fifty pods; that stampede makes the database worse. Readiness pulls those pods out of service until the dependency returns, and the process stays warm.\n\nKeep the liveness endpoint local and fast. A two-second timeout on a liveness probe that calls another microservice will restart you whenever that neighbor blips. Put the neighbor on readiness only if you truly cannot serve without it, and prefer a short timeout so a slow dependency does not pile up probe threads.",
+    "followUps": [
+      "What does a startup probe change? — It delays liveness and readiness until the app has booted, so a slow start is not treated as a deadlock.",
+      "Should readiness call every downstream service? — Only the ones without which every request fails. Optional recommendations belong behind a timeout and a fallback, not on the probe.",
+      "Where do you configure the endpoints? — AddHealthChecks with tags, then MapHealthChecks with a Predicate so live and ready do not run the same list."
+    ]
+  },
+  {
+    "id": "ms-006",
+    "topicId": "microservices",
+    "title": "Closed, open, and half-open",
+    "prompt": "Name the circuit breaker states you expect in a .NET client, and explain what the half-open state actually does after the break duration ends.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "circuit-breaker",
+      "polly",
+      "resilience"
+    ],
+    "spokenAnswer": "The states are Closed, Open, and HalfOpen. Closed means calls go through and failures are counted. Open means calls fail immediately, without touching the dependency, for the break duration. Half-open is not a guess that the dependency healed because a timer elapsed. The timer only decides when a trial is allowed. Half-open sends that trial. Success moves back to Closed. Failure opens the circuit again.",
+    "explanation": "A circuit breaker protects a sick dependency from a retry stampede and protects the caller from waiting on timeouts. While the state is Closed, a sample of recent calls is scored. In Polly 8 you set a minimum throughput, a sampling window, and a failure ratio. One unlucky 500 should not open the breaker; a real outage should.\n\nWhen the ratio is breached, the state becomes Open. Subsequent calls throw BrokenCircuitException, or the HTTP handler returns the breaker's rejection, for BreakDuration. That duration is a cool-down, not a diagnosis. Nothing about the timer proves pricing is healthy again.\n\nWhen the cool-down ends, the state becomes HalfOpen and a trial call is allowed through. If the trial succeeds, the breaker closes and normal traffic resumes. If the trial fails, the breaker opens and the cool-down starts over. Other callers do not all rush in during the trial. Polly also has an Isolated state for a manual hold, which is separate from this automatic cycle. The older Polly v7 API expressed the same three states on a Policy. New code should use a ResiliencePipeline and AddCircuitBreaker.",
+    "followUps": [
+      "What should a caller do when the circuit is open? — Fail fast with a clear error or a safe fallback. Do not wait, and do not immediately retry the same dependency in a loop.",
+      "Why require a minimum number of calls before opening? — A handful of errors during deploy noise would otherwise open the breaker and shed healthy traffic.",
+      "Is half-open the same as closed with a short timer? — No. Closed is normal traffic. Half-open is a controlled trial whose result, not the clock, decides the next state."
+    ]
+  },
+  {
+    "id": "ms-007",
+    "topicId": "microservices",
+    "title": "Register a typed pricing client",
+    "prompt": "Show how you would register a typed HttpClient for the pricing service in Program.cs, including the base address, and explain why the factory is involved.",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "typed-clients",
+      "ihttpclientfactory",
+      "csharp"
+    ],
+    "spokenAnswer": "I register PricingClient with AddHttpClient, set BaseAddress from configuration, and inject PricingClient where I need a quote. IHttpClientFactory owns the handler lifetime, so we reuse connections without freezing DNS for the life of the process. The typed client itself stays a thin wrapper that sends the request and reads JSON. Resilience and DNS recycling build on this registration; they are not a second HTTP stack.",
+    "explanation": "Approach: one typed client per downstream service keeps timeouts, headers, and handlers from leaking across hosts. AddHttpClient wires PricingClient to a named handler pipeline and registers it as transient. The constructor takes HttpClient; the factory populates BaseAddress and any default headers before your method runs.\n\nDo not new up HttpClient inside GetQuoteAsync. That bypasses the pool. Do not inject PricingClient into a singleton, because the captive client would pin one handler. Consumers should be scoped or transient, matching a request or a unit of work.\n\nThe snippet sets a finite HttpClient.Timeout only as a backstop for this beginner registration. Once a Polly resilience pipeline owns attempt and total timeouts, set HttpClient.Timeout to InfiniteTimeSpan so the two clocks do not race. The next questions add SocketsHttpHandler.PooledConnectionLifetime and AddResilienceHandler on this same registration.",
+    "code": "builder.Services.AddHttpClient<PricingClient>(client =>\n{\n    var baseUrl = builder.Configuration[\"Pricing:BaseUrl\"]\n        ?? throw new InvalidOperationException(\"Pricing:BaseUrl is required.\");\n    client.BaseAddress = new Uri(baseUrl);\n    client.DefaultRequestHeaders.Accept.ParseAdd(\"application/json\");\n    client.Timeout = TimeSpan.FromSeconds(5);\n});\n\npublic sealed class PricingClient(HttpClient http)\n{\n    public async Task<PriceQuote?> GetQuoteAsync(string sku, CancellationToken cancellationToken)\n    {\n        using var response = await http.GetAsync(\n            $\"quotes/{Uri.EscapeDataString(sku)}\",\n            HttpCompletionOption.ResponseHeadersRead,\n            cancellationToken);\n        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)\n            return null;\n        response.EnsureSuccessStatusCode();\n        return await response.Content.ReadFromJsonAsync<PriceQuote>(cancellationToken);\n    }\n}",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "What is a named client versus a typed client? — A named client is resolved from IHttpClientFactory by string. A typed client is a class the container injects. Prefer typed when one class owns the host.",
+      "Why set BaseAddress instead of absolute URIs everywhere? — Relative URIs stay short and you cannot accidentally call the wrong host from this client.",
+      "What does ResponseHeadersRead change? — SendAsync completes when headers arrive, so you can stream the body and honor cancellation while reading it."
+    ]
+  },
+  {
+    "id": "ms-008",
+    "topicId": "microservices",
+    "title": "Problem Details on service errors",
+    "prompt": "Another service returns an error to yours. How should an ASP.NET Core API describe that failure to its own caller, and which fields do you expect in the body?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "problem-details",
+      "http",
+      "api-design"
+    ],
+    "spokenAnswer": "I return application/problem+json, the Problem Details shape from RFC 9457. The body carries type, title, status, and a detail a caller can log, plus instance and a trace id so support can find the request. Validation failures add an errors object. I do not put a stack trace in the production body, and I do not invent a different error envelope for every service. ASP.NET Core's AddProblemDetails and Results.Problem already speak this format.",
+    "explanation": "Callers of microservices fail in boring ways: a 409 from inventory, a 422 from validation, a 503 from an open circuit. If each service invents { \"errorCode\", \"message\" } with different casing, the gateway cannot handle them uniformly and the UI cannot show a stable message. Problem Details is that shared shape. Content type is application/problem+json.\n\ntype is a URI that identifies the problem class, not necessarily a page someone opens. title is a short stable summary. status matches the HTTP status. detail is specific to this occurrence. instance identifies this request. Extensions hold traceId, taken from Activity.Current, and any safe business fields. Validation uses the errors dictionary so a form can bind field messages.\n\nIn ASP.NET Core, AddProblemDetails plus an IExceptionHandler or UseExceptionHandler keeps controllers free of try/catch. Map status codes deliberately: a missing SKU is 404, a business conflict is 409, a downstream timeout is 504 or 503, and a bug is 500 with no internal detail. Log the exception server-side with the same trace id you returned. The caller should log status, type, and trace id, not scrape detail for control flow.",
+    "followUps": [
+      "Why include a trace id on the problem? — The caller opens a ticket with that id, and you find the span in App Insights or the log store without guessing the time window.",
+      "Should detail contain the SQL error? — No. Detail is for humans and clients. Connection strings, queries, and stack frames stay in server logs.",
+      "What status fits an open circuit? — 503 Service Unavailable is the usual choice, sometimes with a Retry-After, because the caller asked for something this hop cannot reach right now."
+    ]
+  },
+  {
+    "id": "ms-009",
+    "topicId": "microservices",
+    "title": "Liveness probe restarts the fleet",
+    "prompt": "During a short database blip every pod of the order service restarts, then the database gets a connection storm and the outage lasts much longer. How do you approach it?",
+    "difficulty": "beginner",
+    "type": "scenario",
+    "tags": [
+      "health-checks",
+      "kubernetes",
+      "scenario"
+    ],
+    "spokenAnswer": "I would bet the liveness probe depends on the database. Kubernetes treats a failed liveness check as a dead process and restarts the pod. Restarting does not help a down database, and fifty pods booting together can exhaust the database's connections. I would split the probes: liveness only proves the process can respond, readiness is what checks the database and pulls pods out of rotation without killing them. Then I would confirm startup probes exist so a slow boot is not killed either.",
+    "explanation": "Clarify: I ask how long the database blip was, whether pods restarted or only went unready, which probe path failed, and whether this is the only service that bounced. I also ask if a deploy was in progress.\n\nHypotheses:\n- Liveness and readiness share one endpoint that opens a database connection.\n- The probe timeout is shorter than a loaded health query, so a slow database looks like a dead process.\n- There is no startup probe, and a migration at boot loses the liveness race.\n- Restarts are real deadlocks, and the database storm is a second problem.\n\nDiagnostics: I read the Kubernetes events for Killing and Unhealthy on the order deployment and note the probe path. I hit /health/live and /health/ready myself and compare. I check the health-check registration for a DbContext check on the live tag. App Insights or container logs around the blip show restart loops rather than request failures only. Connection metrics on SQL show a spike just after the restarts.\n\nFix: Move the database check to the ready tag only. Liveness returns healthy if the process is serving the probe thread. Add a startup probe with a generous failure threshold so boot can finish. Cap readiness timeout so probes cannot pile up. If the pool was exhausted by the storm, raise the readiness failure threshold slightly so one slow check does not flap, but do not point liveness at SQL to \"stop the flap.\"\n\nPrevention: A pipeline check or a review rule forbids downstream I/O on the live endpoint. A game day kills the database for 30 seconds and expects pods to go unready and then recover without a restart loop.",
+    "followUps": [
+      "What should you see in Kubernetes events if liveness failed? — Unhealthy probe warnings followed by Killing events, then new pods starting, repeated for the blip.",
+      "Can readiness check the database? — Yes. Failing readiness removes the pod from Service endpoints and leaves the process running.",
+      "What if the process is genuinely deadlocked? — Liveness that only touches memory and a local deadline still fails, so Kubernetes can restart a wedged process."
+    ]
+  },
+  {
+    "id": "ms-010",
+    "topicId": "microservices",
+    "title": "A database per service",
+    "prompt": "Why do microservice guides say each service should have its own database, and what goes wrong if several services share one product table?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "database-per-service",
+      "data-ownership",
+      "boundaries"
+    ],
+    "spokenAnswer": "Each service is the only writer of its data, so it can change its schema and ship without coordinating a lock with every neighbor. If orders, pricing, and search all use one product table, any migration, index change, or hot query hits all of them. You also cannot tell who is allowed to update a price. They look separate in Kubernetes and behave as one coupled system. Other services should get product data through an API or an event, not through a cross-database join.",
+    "explanation": "Database-per-service means a private schema and an exclusive write path. The physical server can still be shared early on if each service has its own database or schema and credentials that cannot read the others. The rule that matters is logical ownership: pricing is the only code that updates a price.\n\nA shared table undoes the split. Teams block each other on migrations. A long lock in a reporting query stalls checkout. A column rename becomes a multi-repo release. Foreign keys and joins across services feel convenient and then make it impossible to move or scale one of them. That arrangement is often called a distributed monolith: many deployables, one data model.\n\nThe replacement for a join is either a synchronous call to the owning service when you need a fresh answer, or a local read model updated from events when you can tolerate a delay. Reporting can use a replica or a warehouse fed by those events. It should not log into the service database with a shared SQL login \"just for this report.\"",
+    "followUps": [
+      "Can two services share a SQL server instance? — Yes, early on, if credentials and schemas are isolated. Sharing a server is not the same as sharing tables.",
+      "How does a service get another service's data for a screen? — Call the owner's API when it must be current, or keep a narrow local copy fed by events when stale-by-seconds is acceptable.",
+      "Who runs migrations? — Only the owning service's pipeline. No other repo has a connection string that can ALTER those tables."
+    ]
+  },
+  {
+    "id": "ms-011",
+    "topicId": "microservices",
+    "title": "Stale DNS after pricing moves",
+    "prompt": "Pricing was redeployed onto new pod IPs twenty minutes ago, but a slice of order pods still fail to connect or hit the old addresses. CPU on orders is low. Where do you look in the HTTP stack?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "dns",
+      "sockets-http-handler",
+      "ihttpclientfactory"
+    ],
+    "spokenAnswer": "I suspect pooled connections that never refresh DNS. A long-lived SocketsHttpHandler keeps TCP connections to the old pricing addresses because PooledConnectionLifetime defaults to infinite. IHttpClientFactory normally avoids that by rotating handlers about every two minutes. A static HttpClient, or a primary handler someone registered as a singleton, skips that rotation. I would find that registration and set a finite PooledConnectionLifetime, around two minutes, or let the factory rotate handlers again.",
+    "explanation": "Clarify: I ask whether failures are connection resets to specific IPs, what fraction of pods are affected, whether those pods are the long-lived ones, and whether pricing's Service endpoints changed. I ask if a custom primary handler was added recently.\n\nHypotheses:\n- A static HttpClient or singleton SocketsHttpHandler is pinned to addresses resolved at first use.\n- PooledConnectionLifetime is InfiniteTimeSpan, so pooled connections ignore the new DNS.\n- Handler lifetime was set to infinite and nothing else recycles connections.\n- A custom DNS cache or an HttpClientHandler from the old .NET Framework style is in the path. ServicePointManager is not the model on modern .NET; SocketsHttpHandler is.\n\nDiagnostics: Compare failing pod age with healthy pod age. Capture the remote address on a failed request, or a short packet capture, and compare with the current Endpoints of the pricing Service. Read the DI registration for AddHttpClient and any ConfigurePrimaryHttpMessageHandler. dotnet-counters on System.Net.Http shows failed requests without a CPU spike. DNS TTL on the cluster is short, which makes a stale pool obvious after a rollout.\n\nFix: Use IHttpClientFactory for this client. Either keep the default handler lifetime near two minutes, or, if you intentionally keep one handler, set SocketsHttpHandler.PooledConnectionLifetime to about two minutes so connections are not reused past a DNS change. Do not also set a five-second lifetime; that churns TLS handshakes and SNAT ports. Deploy the fix and recycle the old pods once so existing bad pools die.\n\nPrevention: A test or architecture check rejects new HttpClient() stored in a static field. Document the pair of settings: factory rotation, or infinite handler lifetime plus a finite PooledConnectionLifetime. After a game day that deletes pricing pods, orders should follow the new endpoints within one recycle window.",
+    "followUps": [
+      "What is the default pooled connection lifetime? — Infinite. Connections stay until they idle out or break, which is why a long-lived handler can ignore a DNS change.",
+      "Does the factory's two-minute handler lifetime fix DNS by itself? — Yes, if the factory is actually creating the handlers. A custom singleton primary handler bypasses that recycle.",
+      "Why not set the lifetime to five seconds to be safe? — You pay a TLS handshake on almost every call and can exhaust SNAT or ephemeral ports under load."
+    ]
+  },
+  {
+    "id": "ms-012",
+    "topicId": "microservices",
+    "title": "Polly 8 pipelines and old policies",
+    "prompt": "A codebase still builds Polly v7 PolicyWrap objects, and new HTTP clients need retries and a breaker. Which API do you write against now, and what do you say about the older one?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "polly",
+      "resilience-pipeline",
+      "http-client"
+    ],
+    "spokenAnswer": "New code uses Polly 8. I build a ResiliencePipeline, usually through AddResilienceHandler or AddStandardResilienceHandler on the typed client. Strategies are AddRetry with jitter, AddCircuitBreaker, AddTimeout, and AddHedging when a hedge is justified. Polly v7 Policy, IAsyncPolicy, and PolicyWrap are the older API. I do not add a new PolicyWrap beside a v8 pipeline on the same client. When we touch an old client, we migrate that client rather than mixing the two models.",
+    "explanation": "Polly 8 replaced the policy model with ResiliencePipeline and ResiliencePipelineBuilder. Strategies are composed explicitly, they share a cancellation story, and telemetry hooks into the same meters you can export with OpenTelemetry. The HTTP integration lives in Microsoft.Extensions.Http.Resilience. AddStandardResilienceHandler attaches a sensible default pipeline: a total timeout, retry with jitter, a circuit breaker, and an attempt timeout. AddResilienceHandler is the escape hatch when a dependency needs different numbers, or when the call must not retry.\n\nThe v7 surface, Policy.Handle, WaitAndRetryAsync, CircuitBreakerAsync, and PolicyWrap, still appears in older services. It works, but it is a different composition model and a different set of exception types. Wrapping a v8 pipeline inside a v7 policy, or the reverse, makes timeout and retry order impossible to reason about. Pick v8 for every client you create or significantly edit, and leave untouched v7 code on a tracked migration list.\n\nHedging is a v8 strategy, AddHedging, used by AddStandardHedgingHandler. It is not a retry. Say that out loud in review so nobody stacks both on a payment POST. The rest of this topic uses the v8 names only, and mentions Policy only to identify code that should be moved.",
+    "followUps": [
+      "Which package adds AddResilienceHandler? — Microsoft.Extensions.Http.Resilience, on top of the Polly 8 resilience pipeline types.",
+      "What does AddStandardResilienceHandler give you? — A default outer-to-inner pipeline of total timeout, retry with jitter, circuit breaker, and attempt timeout, which you then tune.",
+      "How do you recognize v7 code in review? — Types such as IAsyncPolicy, PolicyWrap, and static Policy.Handle or CircuitBreakerAsync. Those are the older API."
+    ]
+  },
+  {
+    "id": "ms-013",
+    "topicId": "microservices",
+    "title": "Retry with exponential jitter",
+    "prompt": "Add a Polly 8 retry to the catalog typed client that retries transient HTTP failures with exponential backoff and jitter. Explain why the jitter is there.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "polly",
+      "retry",
+      "jitter"
+    ],
+    "spokenAnswer": "I add a resilience handler on the catalog HttpClient and call AddRetry with exponential backoff and UseJitter set to true. Retries cover connection failures and the usual transient status codes, not a 400. Jitter spreads the retry times so a fleet does not stampede the catalog on the same millisecond when it comes back. I still cap the attempts, and I only do this because a catalog read is idempotent.",
+    "explanation": "Approach: register the retry on the typed client with AddResilienceHandler so every call site inherits it. HttpRetryStrategyOptions already knows how to treat HTTP. Set MaxRetryAttempts, Delay, BackoffType Exponential, and UseJitter true. Three attempts means one try plus retries; keep the name straight when you talk about load. A 250 millisecond base with exponential growth and jitter is a starting point for an in-cluster read, then you check that the worst case still fits the caller's timeout budget.\n\nWithout jitter, every instance waits 250 milliseconds, then 500, then one second, and hits catalog together. That is a retry storm. Jitter draws a delay inside the backoff window so the herd spreads out. It does not reduce the total number of calls; the attempt cap and a circuit breaker do that.\n\nDo not copy this handler onto a payment POST. A retry there needs an idempotency key minted once per logical charge. Also separate user cancellation from an attempt timeout: if the shopper aborted, do not retry. Polly's timeout strategy throws its own rejection, which is the one a retry is allowed to handle when the method is safe.",
+    "code": "builder.Services.AddHttpClient<CatalogClient>(client =>\n{\n    client.BaseAddress = new Uri(builder.Configuration[\"Catalog:BaseUrl\"]!);\n    client.Timeout = Timeout.InfiniteTimeSpan;\n})\n.AddResilienceHandler(\"catalog\", (pipeline, _) =>\n{\n    pipeline.AddRetry(new HttpRetryStrategyOptions\n    {\n        MaxRetryAttempts = 3,\n        Delay = TimeSpan.FromMilliseconds(250),\n        BackoffType = DelayBackoffType.Exponential,\n        UseJitter = true,\n    });\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is HttpClient.Timeout infinite in this snippet? — The resilience pipeline should own the deadline. A short HttpClient.Timeout would cancel the send underneath the retry.",
+      "Does jitter change how many calls you make? — No. It changes when they land. You still need a small MaxRetryAttempts and a breaker.",
+      "Which results are worth retrying? — Connection failures and transient statuses such as 408, 429, and 5xx. Honor Retry-After on 429. Do not retry a 400 or a business 409."
+    ]
+  },
+  {
+    "id": "ms-014",
+    "topicId": "microservices",
+    "title": "Retry only idempotent work",
+    "prompt": "Which outbound operations are safe to retry automatically, and what must a POST that captures a card payment have before any retry is even considered?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "idempotency",
+      "retry",
+      "payments"
+    ],
+    "spokenAnswer": "Retry a call only when doing it twice is the same as doing it once. A GET quote is usually safe. A PUT that sets a known state is safe if the server really overwrites. A POST that captures a payment is not safe by itself. A timeout does not prove the charge failed; the server may have committed and the response was lost. Before any retry, the client sends an idempotency key minted once for that charge, and the payment service stores the key and the first result, returning that result on a replay.",
+    "explanation": "Idempotent means a duplicate request does not change the outcome. HTTP method is only a hint. GET and HEAD should not have side effects. PUT and DELETE are idempotent when the URL identifies the resource and the server does not append a second effect. POST is not idempotent unless you add a protocol for it.\n\nThe dangerous case is ambiguity. The client sees a timeout, a reset, or an open circuit after the bytes were sent. Payments may have captured the card at that moment. Retrying with a new implicit identity creates a second capture. The idempotency key, often a header, is the identity of the operation. The client generates it when the user confirms payment, stores it with the order attempt, and sends the same value on every retry. The server's unique constraint on that key makes the race safe: the second request finds the first row and returns the original response, including the same authorization id.\n\nGenerating a new GUID inside a delegating handler on each attempt defeats the scheme, because each retry looks new. Generating it once per process and reusing it across customers is just as wrong. One key, one logical charge. Automatic Polly retries stay off this method until that contract exists and is tested. Even then, prefer a single attempt plus a reconciliation job over an aggressive retry.",
+    "followUps": [
+      "Where is the key created? — In the application when the charge is decided, then persisted with the order. The HTTP retry layer only forwards the same header.",
+      "What does the server store? — The key, the request hash, the final status, and the response body, with a unique index on the key.",
+      "Is a 500 from payments safe to retry blindly? — No. A 500 can happen after the capture was committed. Treat it as unknown unless the body or a lookup by idempotency key says otherwise."
+    ]
+  },
+  {
+    "id": "ms-015",
+    "topicId": "microservices",
+    "title": "A timeout budget across three hops",
+    "prompt": "The gateway allows 1500 milliseconds for checkout. Checkout calls inventory, and inventory calls the warehouse system. How do you split that time so a slow warehouse does not eat the whole request?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "timeouts",
+      "cancellation",
+      "resilience"
+    ],
+    "spokenAnswer": "I give each hop a budget shorter than its caller, and I leave room for local work. A sketch I would defend: the gateway cancels at 1500 milliseconds, checkout's total timeout for inventory is about 800, and inventory's attempt timeout for the warehouse is about 400. Retries have to fit inside those totals, so inventory does not retry three one-second calls under an 800 millisecond budget. Every hop passes the CancellationToken. When checkout's deadline fires, inventory and the warehouse stop.",
+    "explanation": "A timeout budget is a single deadline owned by the user request and sliced as it moves inward. If every service uses a 30 second HTTP timeout, the gateway gives up at 1.5 seconds while checkout, inventory, and the warehouse keep working. The user retries, and now four requests are in flight for one click. Tail latency and load both climb while CPU on the waiting services stays modest.\n\nSet two timeouts in the Polly 8 pipeline, not one. The attempt timeout caps a single try. The total timeout caps the try plus retries and backoff. The total timeout at hop N must be lower than the attempt budget hop N-1 gave it, minus serialization and local CPU. With a gateway budget of 1500 milliseconds, checkout might spend 200 locally and allow 800 for inventory. Inventory might spend 150 locally and allow 400 for the warehouse, with zero or one retry only if the remainder of the 800 still covers it. Write the arithmetic down. \"Three retries\" that do not fit are not retries; they are guaranteed cancellations.\n\nHttpClient.Timeout is a third clock. Set it to InfiniteTimeSpan when the pipeline's total timeout is authoritative, otherwise the client timeout cancels the pipeline early or, if it is very long, lets work continue after Polly gave up. Flow CancellationToken into SendAsync, into EF, and into any message publish so a cancelled checkout does not become a warehouse allocation that nobody asked for. Cancellation is still not proof the warehouse did nothing; pair it with idempotency on anything that charges or reserves.",
+    "followUps": [
+      "Why have both an attempt timeout and a total timeout? — The attempt timeout stops one hung try. The total timeout stops the sum of tries and backoff from exceeding the caller's budget.",
+      "What happens if only the gateway has a timeout? — Inner services run to their default, often 100 seconds, and the user's retry stacks more work behind a response nobody will read.",
+      "Where do you document the numbers? — Next to the client registration, and in the service's SLO note, so a later retry change has to redo the arithmetic."
+    ]
+  },
+  {
+    "id": "ms-016",
+    "topicId": "microservices",
+    "title": "Correlation ids and traceparent",
+    "prompt": "A support engineer has a failing checkout id and needs to see the order service and the payment service in one trace. What headers and .NET types make that possible?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "tracing",
+      "traceparent",
+      "correlation-id"
+    ],
+    "spokenAnswer": "I use W3C trace context. The header is traceparent, a version, trace id, span id, and flags. ASP.NET Core stores that on Activity.Current, and the OpenTelemetry HTTP client instrumentation copies it onto the outgoing call, so payment becomes a child span of the same trace. I log Activity.Current.TraceId as the correlation id the support engineer already has. A custom X-Correlation-ID is fine as a business header if it carries that same trace id, not a second unrelated GUID.",
+    "explanation": "traceparent looks like 00-{32 hex trace id}-{16 hex span id}-{2 hex flags}. tracestate is an optional vendor extension. ASP.NET Core creates an Activity for the incoming request and, by default, accepts W3C headers. Anything you log with the activity's trace id can be joined later. Anything you start on a new thread without flowing ExecutionContext, or any HttpClient that is not instrumented, starts a new trace and the support view breaks.\n\nPrefer one id. OpenTelemetry's HttpClient instrumentation injects traceparent from Activity.Current. You do not hand-roll that header unless you are calling an SDK that cannot be instrumented. If a gateway already sends X-Correlation-ID, set it from the trace id when it is missing, and echo it on the response. Do not generate a fresh GUID per hop or the ticket will not match the logs.\n\nThe same context has to cross asynchronous boundaries. A message needs the traceparent stored in its headers at publish time and extracted when the consumer starts. A background task that uses Task.Run without the current activity, or a timer that publishes from a singleton, will otherwise look like a brand new trace. Baggage is for extra business context, such as a tenant id, and is not a substitute for the trace id.",
+    "followUps": [
+      "What is the difference between trace id and span id? — The trace id is constant for the whole request. The span id identifies this hop and changes on each child call.",
+      "Does HttpClient add traceparent by itself? — Only when an instrumentation library or a handler enriches the request from Activity.Current. A bare client will not invent a W3C header.",
+      "Why not a random correlation GUID on every service? — Support would have three ids for one click. Log the W3C trace id and pass it through unchanged."
+    ]
+  },
+  {
+    "id": "ms-017",
+    "topicId": "microservices",
+    "title": "Cancelled checkout still captures payment",
+    "prompt": "The gateway gives up at two seconds and the shopper sees an error, yet payments still captures the card and a retry captures it again. How do you trace that through the .NET call chain?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "cancellation",
+      "idempotency",
+      "timeouts"
+    ],
+    "spokenAnswer": "The gateway cancelled, but the order service probably did not pass that CancellationToken into the payment HttpClient, so the capture kept running after the shopper was gone. A timeout is also not proof of failure: payments may have committed and the response was dropped. The retry then started a second capture because there was no idempotency key. I would pass the token on every hop and mint one payment key for the attempt, stored before the call and reused on every replay.",
+    "explanation": "Clarify: I ask whether the shopper retried, whether two capture rows exist, what the gateway timeout is, and whether order logs show OperationCanceledException or a later 201 from payments. I ask if the payment call is inside a Polly retry.\n\nHypotheses:\n- ChargeAsync ignores the request CancellationToken, so gateway abort does not reach HttpClient.SendAsync.\n- HttpClient.Timeout is 100 seconds, far above the gateway, so the outgoing call lives on.\n- The handler mints a new idempotency key per attempt, or there is no key at all.\n- The token is passed, but a background retry in Polly treats the user cancel as a transient error and tries again.\n\nDiagnostics: One trace, joined by traceparent, should show the gateway span ending at about two seconds and the payment server span continuing. Order service logs either lack a cancel exception or show one after the payment dependency has already completed. Payment storage shows two captures for one order id, or one capture plus a second request with a different key. Code search for SendAsync and PostAsJsonAsync calls that omit the token. Confirm Polly ShouldHandle does not retry OperationCanceledException caused by the caller's token.\n\nFix: Thread CancellationToken from the controller into the typed client, EF saves, and any publish. Set the payment total timeout below the gateway budget. Turn off automatic retry for this POST until the key exists. Mint the idempotency key when the shopper confirms, save it with the order, and send that same header on every attempt. Payments enforces a unique key and returns the original capture result.\n\nPrevention: A reviewer checklist for outbound calls includes the token and, for unsafe methods, the idempotency header. A test aborts the caller token and asserts the downstream request is cancelled, and a second test replays the same key and asserts one capture. Remember that cancel can still lose the race with commit, so the key is mandatory even when the token is perfect.",
+    "followUps": [
+      "Why is cancellation not enough on its own? — The server can commit in the window after it received the request and before it observed the disconnect. The client then sees cancel or timeout and must reconcile by key.",
+      "Which exception should not be retried? — A caller-driven OperationCanceledException. An attempt-timeout rejection from Polly is a different signal and is only retried for idempotent calls.",
+      "Where should the token be linked to a local deadline? — At the hop that owns the budget, with a linked CancellationTokenSource, so the outgoing call ends before the caller's timer does."
+    ]
+  },
+  {
+    "id": "ms-018",
+    "topicId": "microservices",
+    "title": "Retry storm after a brief outage",
+    "prompt": "Catalog returns 503 for about eight seconds. When it recovers, request rate spikes far above normal and it falls over again. Orders shows modest CPU. What happened, and what do you change?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "retry",
+      "jitter",
+      "circuit-breaker"
+    ],
+    "spokenAnswer": "This is a retry storm. Every order pod retried the catalog on the same backoff schedule, so the moment catalog recovered it took the original traffic times the extra attempts. CPU on orders stays low because those pods are waiting on HTTP, not computing. I would add jitter, cut the attempt count so it fits the timeout budget, and put a circuit breaker in front so an open circuit fails fast instead of hammering a sick catalog. I would also check that we are not retrying non-idempotent calls in that same handler.",
+    "explanation": "Clarify: I ask how many order replicas were running, the configured MaxRetryAttempts, whether UseJitter is on, and whether a breaker exists. I ask if the spike was all GETs and what catalog's rate limit is.\n\nHypotheses:\n- Exponential retry without jitter aligns hundreds of pods on the same delays.\n- Retry count is high, so eight seconds of 503s become several extra full-fleet waves.\n- There is no circuit breaker, so callers never fail fast during the outage.\n- A shared retry handler also replays POSTs, adding real duplicate work, not just reads.\n- Client timeouts are longer than catalog's own, so catalog keeps queued work the client already abandoned.\n\nDiagnostics: Catalog request rate and 503 rate around the incident, split by caller. Order dependency traces show repeated attempts with nearly identical gaps, which is the signature of backoff without jitter. Compare attempt timestamps across pods. Read the Polly registration for UseJitter, MaxRetryAttempts, and AddCircuitBreaker. Metrics: catalog saturation (threads, DB pool, HTTP queue) spikes when 503s stop, while order CPU does not.\n\nFix: Enable UseJitter on an exponential AddRetry. Drop attempts so one user click cannot become four catalog calls unless the SLO still holds. Add a circuit breaker that opens on a real sample of failures and then fails fast for the break duration. Half-open must be a trial, not a flood. Add a concurrency limiter so catalog calls have a bulkhead. Confirm this pipeline is on the GET client only.\n\nPrevention: Load-test a dependency 503 and assert the caller QPS during recovery stays inside a known multiple of baseline. Alert on retry rate, not only on error rate. A breaker-open metric should fire before the dependency is overwhelmed a second time.",
+    "followUps": [
+      "How does jitter change the shape of the recovery? — Retries spread across the backoff window instead of landing on one timestamp, so catalog sees a ramp rather than a wall.",
+      "What should the breaker do during those eight seconds? — Open after the failure sample is large enough, reject calls locally, then allow a half-open trial before closing.",
+      "Why is order CPU a poor signal here? — The pods are blocked on I/O. The damage is extra QPS on catalog, visible in dependency rate and catalog saturation."
+    ]
+  },
+  {
+    "id": "ms-019",
+    "topicId": "microservices",
+    "title": "gRPC or HTTP between services",
+    "prompt": "You are adding an internal catalog API used only by other .NET services, and a public API used by browsers. When would you choose gRPC, and when would you stay on HTTP with JSON?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "grpc",
+      "http",
+      "contracts"
+    ],
+    "spokenAnswer": "I keep HTTP and JSON for the public browser API. It is easy to debug, cache, and call from any client, and it fits Problem Details. For the internal catalog, I consider gRPC when we want a strict protobuf contract, smaller payloads, or server streaming, and when every hop is HTTP/2 end to end. In .NET I register that client with AddGrpcClient, which still sits on IHttpClientFactory, so the same resilience handler, timeouts, and traceparent story apply. I do not force gRPC through a proxy that downgrades to HTTP/1.1.",
+    "explanation": "HTTP/JSON optimizes for reach and operability. Curl works, logs are readable, CDNs and API gateways understand it, and browsers call it without a special stack. The costs are larger bodies and a contract that is only as strict as your OpenAPI discipline. That is the right trade for a public API and for many internal ones that humans still troubleshoot daily.\n\ngRPC uses HTTP/2 and protobuf. Contracts are .proto files, payloads are compact, and streaming is first class. .NET exposes this through Grpc.Net.ClientFactory: AddGrpcClient registers a typed client and uses IHttpClientFactory underneath, so AddStandardResilienceHandler, PooledConnectionLifetime, and OpenTelemetry HTTP instrumentation still apply. Deadlines are native to gRPC; set them from the same timeout budget you would use for HTTP, and still pass a CancellationToken.\n\nThe operational constraints decide it. Every proxy, mesh sidecar, and Windows or Linux hop must allow HTTP/2 and not buffer streams forever. Browser clients need gRPC-Web or a JSON facade. Status codes are gRPC codes, so your gateway has to map them if a browser is involved. If the team cannot explain those constraints, ship HTTP/JSON with a versioned contract and contract tests. You can move a hot internal method to gRPC later without changing the public edge.",
+    "followUps": [
+      "Does AddGrpcClient bypass IHttpClientFactory? — No. The client factory is built on it, so handler lifetime, resilience, and sockets settings still apply.",
+      "Where do timeouts live in gRPC? — On the call deadline, aligned with the hop budget, plus the resilience pipeline if you added one around the channel.",
+      "When is gRPC a bad internal default? — When a proxy terminates HTTP/1.1, when operators cannot read the payloads in incidents, or when the call is a simple CRUD read with no streaming need."
+    ]
+  },
+  {
+    "id": "ms-020",
+    "topicId": "microservices",
+    "title": "A Problem Details response body",
+    "prompt": "Show the C# that returns a problem document when checkout fails because inventory cannot reserve the requested quantity, and say how a caller should use it.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "problem-details",
+      "json",
+      "api-design"
+    ],
+    "spokenAnswer": "I return 409 with application/problem+json. The body uses the Problem Details fields: a stable type URI, a title, the status, a detail that names the SKU and the quantities, the instance path, and a traceId extension so support can open the right trace. The caller branches on status and type, not on the English detail. It logs the trace id with its own span.",
+    "explanation": "Output: a 409 problem document for an inventory conflict. type is an application URI the client can switch on. title stays stable even when detail changes per request. status duplicates the HTTP status so a logged body is still meaningful. detail is safe to show to a developer and specific to this SKU. instance is the order path. traceId is Activity.Current.TraceId, the same value as the W3C trace id. errors is optional here; include it when the conflict maps to a field the UI can highlight.\n\nASP.NET Core can emit this through Results.Problem or a typed result from an IExceptionHandler after AddProblemDetails. Set the content type to application/problem+json. Do not wrap it again in { \"data\", \"error\" }. Downstream services should return the same shape so the order service can forward type and traceId instead of translating every failure into a new dialect.\n\nThe caller must not parse detail with string contains checks. Those break when copy changes. Switch on status plus type, and surface title or a localized string from the client's own map. Always log traceId next to the outgoing dependency span.",
+    "code": "return Results.Problem(\n    title: \"Not enough inventory to reserve\",\n    detail: \"SKU-17 has 1 unit available and the checkout asked for 3.\",\n    statusCode: StatusCodes.Status409Conflict,\n    type: \"https://api.contoso.example/problems/inventory-short\",\n    instance: \"/orders/9f2c1a\",\n    extensions: new Dictionary<string, object?>\n    {\n        [\"traceId\"] = Activity.Current?.TraceId.ToString(),\n        [\"errors\"] = new Dictionary<string, string[]>\n        {\n            [\"quantity\"] = [\"Requested quantity exceeds available stock.\"]\n        }\n    });",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is type a URI? — It is a stable identifier for the problem class. Clients match on it. It does not have to be a public web page.",
+      "What HTTP status should wrap this body? — 409 Conflict, and the status field inside the JSON should say 409 as well.",
+      "How does traceId relate to traceparent? — It is the trace id portion of the W3C traceparent for this request, so logs and App Insights line up."
+    ]
+  },
+  {
+    "id": "ms-021",
+    "topicId": "microservices",
+    "title": "What a contract test is for",
+    "prompt": "Your consumer tests mock the payment service and stay green, then a provider rename breaks production. What kind of test would have failed first, and where does it run?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "contract-tests",
+      "pact",
+      "testing"
+    ],
+    "spokenAnswer": "Those mocks only prove the consumer talks to itself. A contract test records the interaction the consumer actually needs, including field names and status codes, and the provider replays that contract against its real endpoints. In .NET that is often PactNet. The provider pipeline verifies the published pact on every change, so renaming unitPrice to price fails in CI before the consumer is redeployed. An OpenAPI diff catches schema breaks; the pact also catches the examples and status codes the consumer relies on.",
+    "explanation": "A consumer-driven contract is a file, produced by the consumer's tests, that says \"when I POST this body, I need a 201 and these fields.\" The provider downloads that pact and verifies it. The mock in the consumer unit test is still useful for local logic, but it will happily return a field the provider deleted last week. That is why production breaks while CI is green.\n\nRun verification on the provider pull request, not only nightly. A breaking change should fail the team that introduced it, while they still have the branch open. Publish the pact from the consumer build to a broker, versioned by git sha, and let the provider verify the pacts of the consumers it claims to support. Tag a version as deployed so you do not verify against an abandoned branch forever, and do not ignore a failing consumer that is still in production.\n\nContract tests are not a substitute for a resilience drill or a performance test. They do not start both services, so they miss timeouts, auth misconfiguration, and data bugs. They also do not replace an idempotency test on the payment key. Pair them with a thin end-to-end smoke on the critical path. Schema-only OpenAPI diffs miss a semantic change such as \"amount is now in cents.\" Put the unit and the meaning in the pact example, not only the property name.",
+    "followUps": [
+      "Why not rely on a shared staging environment instead? — Staging drifts, and the failing consumer may not be deployed there the week the provider renames a field.",
+      "Who owns the contract file? — The consumer proposes the expectations. The provider verifies them and negotiates if a change has to break an old consumer.",
+      "What belongs in the messaging topic instead? — Broker internals, message pact matchers, and how a consumer pact is versioned in the broker UI. Here the point is the service-boundary check."
+    ]
+  },
+  {
+    "id": "ms-022",
+    "topicId": "microservices",
+    "title": "Latency rises while CPU stays quiet",
+    "prompt": "Checkout p95 moved from about 350 milliseconds to roughly 7 seconds during the lunch rush, while CPU on that service stays near 18 percent and memory is flat. How do you investigate?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "performance",
+      "observability",
+      "scenario"
+    ],
+    "spokenAnswer": "Low CPU with a latency jump usually means the process is waiting, not computing. I would open a trace and see which span grew from the old 350 millisecond budget to most of those 7 seconds. My first bets are a downstream call, a SQL pool wait, an HTTP connection pool wait, or thread-pool starvation from blocking on async. I would confirm with dependency duration in App Insights or OpenTelemetry, then dotnet-counters for the HTTP and thread-pool queues, before I touch CPU profiles.",
+    "explanation": "Clarify: I ask whether the jump is only p95 or also p50, which endpoint, whether one dependency's errors rose, and what changed at lunch besides traffic. I ask for the previous trace sample so 350 milliseconds is a real baseline, not a guess.\n\nHypotheses:\n- A downstream span, payments or SQL, now consumes most of the 7 seconds, so checkout threads sit in I/O.\n- The HTTP or SQL pool is exhausted and calls wait for a connection while CPU sleeps.\n- Sync-over-async has filled the thread pool; queue length climbs and CPU still looks modest.\n- SNAT or stale pooled connections add connect delays that do not burn CPU.\n- A missing timeout lets calls hang far past the budget, so a few slow calls dominate p95.\n\nDiagnostics: In App Insights or the OpenTelemetry backend, open an end-to-end transaction for a slow checkout and sort spans by duration. If a dependency accounts for about 6 seconds, follow that service next; checkout is the waiter. If the checkout span is slow before the dependency starts, look at local waits. Run dotnet-counters against System.Net.Http current-requests and failed-requests, System.Runtime threadpool-queue-length and threadpool-thread-count, and the Kestrel queue. A high thread-pool queue with low CPU points at blocking calls. SQL Query Store or the dependency command text shows a plan that waits on locks or I/O. Compare connection-pool timeouts in logs with the latency chart.\n\nFix: If the dependency is the 6 second span, apply the timeout budget and fix that service or its query; do not scale checkout CPU. If the pool is exhausted, cap concurrency with a bulkhead and fix the leak of undisposed clients or a too-small pool. If the thread pool is starved, remove .Result and .Wait on the request path. Set attempt and total timeouts so a hung call cannot last 7 seconds inside a user request that nobody will wait for.\n\nPrevention: Alert on p95 and dependency duration together, not CPU alone. A weekly drill reviews the slowest dependency span. Timeouts in the Polly pipeline are checked against the gateway budget whenever retry settings change.",
+    "followUps": [
+      "Which span result tells you to stop looking at checkout CPU? — A child dependency span that holds most of the 7 seconds. Checkout is idle, waiting on that hop.",
+      "What counter suggests thread-pool starvation? — A rising threadpool-queue-length while CPU stays near 18 percent and requests pile up before any dependency starts.",
+      "Why is a CPU profile the wrong first tool? — The cores are not busy. A profile of runnable time will look empty while the request is blocked on a socket or a lock."
+    ]
+  },
+  {
+    "id": "ms-023",
+    "topicId": "microservices",
+    "title": "Bulkheads per downstream service",
+    "prompt": "What is a bulkhead in a microservice client, and why should calls to recommendations not share their concurrency limit with calls to payments?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "bulkhead",
+      "resilience",
+      "isolation"
+    ],
+    "spokenAnswer": "A bulkhead is a concurrency limit around one dependency so a slow neighbor cannot use every thread or connection the process has. Recommendations that hang for seconds should queue or shed inside their own limiter. Payments keeps a separate permit pool, its own circuit breaker, and its own HttpClient pipeline. If they share one pool, a recommendations incident starves checkout even though the payment service is healthy. In Polly 8 that limit is a concurrency limiter on the resilience pipeline, outside the retry.",
+    "explanation": "The name comes from ship compartments. One flooded compartment should not sink the hull. In a service, the scarce resources are thread-pool threads, sockets, and your time budget. A single SemaphoreSlim around \"all outbound HTTP,\" or the default sockets limit with no per-host cap, lets the noisiest dependency take them.\n\nGive each typed client its own pipeline. The recommendations client gets a small permit limit and a short queue because that call is optional: when the limiter is full, return the page without recommendations. The payment client gets a limit sized from real concurrency, a short queue, and a timeout inside the checkout budget, because dropping a payment is a hard failure and should be explicit. The circuit breaker is also per client. Recommendations opening its breaker must not flip payments to Open.\n\nPolly v7 exposed this as BulkheadAsync on a Policy. In Polly 8 you compose a concurrency limiter, often AddConcurrencyLimiter, as the outermost strategy so retries happen inside the permits you already paid for, or you decide deliberately that each retry needs its own permit. Either way, document it. A limiter that is smaller than normal lunch traffic will shed healthy checkouts. Size it from measured in-flight calls, then alert on queue length and rejection count.",
+    "followUps": [
+      "Where should the limiter sit relative to retry? — Usually outside the retry, so one user request holds one permit for its whole attempt budget instead of multiplying permits by retry count.",
+      "What should an optional dependency do when the bulkhead is full? — Shed that feature and answer the core request. Do not wait until the user timeout.",
+      "Is MaxConnectionsPerServer a bulkhead? — It is a socket cap for one host. Pair it with an application limiter so queued waits show up as your metric, not as a silent stall inside the handler."
+    ]
+  },
+  {
+    "id": "ms-024",
+    "topicId": "microservices",
+    "title": "Breaker and attempt timeout together",
+    "prompt": "Register a Polly 8 circuit breaker and an attempt timeout on the inventory HTTP client. Say what each strategy is responsible for and how half-open fits in.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "circuit-breaker",
+      "timeouts",
+      "polly"
+    ],
+    "spokenAnswer": "I add both on the inventory typed client through AddResilienceHandler. The attempt timeout stops one hung call. The circuit breaker stops us from making calls at all once inventory is clearly failing. The breaker stays Closed while it samples. It opens on a real failure ratio, fails fast for the break duration, then goes HalfOpen and allows a trial. Only the trial result closes or reopens it. I still put a total timeout outside any retry so attempts cannot outlive the checkout budget.",
+    "explanation": "Approach: AddCircuitBreaker uses a failure ratio, a minimum throughput, a sampling duration, and a break duration. Those numbers mean \"do not open on a couple of blips, do open when half of a meaningful sample fails, and then stay open long enough for inventory to breathe.\" AddTimeout of one second is the attempt cap for a single try. Because the first strategy added is the outermost, the snippet adds the breaker first and the attempt timeout second, so each call that the breaker allows is still capped at one second.\n\nHalf-open is the state after BreakDuration. It is a trial, not a timer that marks inventory healthy. If you send the entire fleet through the moment the timer fires, you have built a stampede and called it recovery. Polly's half-open trial exists so one probe decides. Keep retries off this client until you have confirmed the call is idempotent and the retry budget fits under the caller's deadline.\n\nHttpClient.Timeout is InfiniteTimeSpan so it does not cancel the pipeline on a different clock. A later total-request timeout should wrap retry if you add retry. An open circuit should surface as a 503 Problem Details to the shopper, with the trace id, not as an unhandled BrokenCircuitException.",
+    "code": "builder.Services.AddHttpClient<InventoryClient>(client =>\n{\n    client.BaseAddress = new Uri(builder.Configuration[\"Inventory:BaseUrl\"]!);\n    client.Timeout = Timeout.InfiniteTimeSpan;\n})\n.AddResilienceHandler(\"inventory\", (pipeline, _) =>\n{\n    pipeline.AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions\n    {\n        FailureRatio = 0.5,\n        MinimumThroughput = 20,\n        SamplingDuration = TimeSpan.FromSeconds(30),\n        BreakDuration = TimeSpan.FromSeconds(15),\n    });\n    pipeline.AddTimeout(TimeSpan.FromSeconds(1));\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is minimum throughput 20? — So a single pod with two failures during a deploy does not open the breaker and fail healthy traffic.",
+      "What does the caller see when the state is Open? — A fast rejection, which this service should turn into a 503 problem response instead of waiting for the one-second timeout.",
+      "Why is the timeout inside the breaker in this snippet? — The breaker is added first, so it is outer. Calls it rejects never wait. Calls it allows still hit the one-second attempt timeout."
+    ]
+  },
+  {
+    "id": "ms-025",
+    "topicId": "microservices",
+    "title": "Draining work on shutdown",
+    "prompt": "Kubernetes sends SIGTERM to your ASP.NET Core pod during a deploy. What should the process do before it exits, and which timeouts have to agree?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "graceful-shutdown",
+      "kubernetes",
+      "hosting"
+    ],
+    "spokenAnswer": "It should stop taking new work, finish the requests it already accepted, then exit. Practically, readiness goes unhealthy as soon as ApplicationStopping fires so the Service drops the pod, in-flight HTTP requests run until they complete or hit the host shutdown timeout, and background services watch the stopping token. terminationGracePeriodSeconds must be longer than that shutdown timeout, or Kubernetes will SIGKILL midway. I also add a short preStop delay so endpoints propagate before the process starts refusing connections.",
+    "explanation": "SIGTERM is a request to drain, not a crash. ASP.NET Core raises IHostApplicationLifetime.ApplicationStopping and stops Kestrel after HostOptions.ShutdownTimeout, which defaults to 30 seconds. Requests accepted before that can finish. New connections should not arrive. If readiness still says healthy, the kube-proxy or ingress keeps sending traffic to a process that is about to die, and shoppers see resets.\n\nPut a health check on ApplicationStopping that reports unhealthy for the ready endpoint only. Liveness stays healthy during drain; a failing liveness probe during shutdown causes an extra restart and confuses the rollout. BackgroundService.ExecuteAsync must honor stoppingToken so a consumer loop leaves the broker cleanly instead of being killed mid-message. In-flight messages still need the idempotency you already require, because a kill can happen at the grace-period limit.\n\nLine the clocks up. If ShutdownTimeout is 25 seconds, terminationGracePeriodSeconds might be 45, including a preStop sleep of 5 to 10 seconds for endpoint removal. A Polly outbound call started during drain should still carry its CancellationToken so you do not begin a brand new payment in the last second. Do not cancel every in-flight checkout at the instant of SIGTERM; give them the grace window, then cancel.",
+    "followUps": [
+      "Why must readiness fail before the process exits? — Otherwise the load balancer still routes to the pod and those requests die with the process.",
+      "What happens if the grace period is shorter than ShutdownTimeout? — Kubernetes sends SIGKILL, in-flight work stops immediately, and you depend on idempotency to recover.",
+      "Should a drain fail the liveness probe? — No. Failing liveness restarts the pod you are trying to retire cleanly and can flap the rollout."
+    ]
+  },
+  {
+    "id": "ms-026",
+    "topicId": "microservices",
+    "title": "A shared table stalls checkout",
+    "prompt": "Pricing runs a long migration against the shared Products table and checkout latency collapses even though the checkout pods were not deployed. How do you explain it, and what do you change first?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "database-per-service",
+      "distributed-monolith",
+      "scenario"
+    ],
+    "spokenAnswer": "Checkout and pricing are a distributed monolith wearing separate deployments. They share Products, so pricing's migration locks or hammers a table checkout reads on the request path. I would confirm the blocking session and the shared login, stop the cross-service reads, and give checkout a private read model it updates from a pricing event. Splitting Kubernetes services without splitting the write model does not give you independent releases.",
+    "explanation": "Clarify: I ask which table the migration touches, whether checkout queries it directly, who owns the connection string, and whether this window matches the pricing pipeline. I ask if other services use the same table.\n\nHypotheses:\n- Checkout's hot query scans or updates Products, and the migration holds a schema lock or a long transaction.\n- A shared SQL login lets any service run an expensive report against the same indexes checkout needs.\n- There is no database-per-service boundary, only a shared dbo schema with many writers.\n- The latency is a coincidence and checkout has its own regression. The timing makes this less likely, but the trace will tell.\n\nDiagnostics: Query Store or a blocking report shows checkout sessions waiting on the pricing migration session. Checkout traces show the time inside SQL, not inside a pricing HTTP call, which is the giveaway that checkout reaches the table directly. Search repositories for the Products table name and for the shared connection string. CPU on checkout pods can stay low while they wait on locks, which matches a waiter rather than a hot loop.\n\nFix: Kill or pause the migration if it is still blocking production, using the database team's normal safety check. Point checkout at an API or a local table it owns for the fields it needs on the hot path, even if the first cut is a narrow copy. Remove checkout's permission to read pricing's tables. Finish the migration in a way that does not lock the hot path, but do not treat a smarter lock as the design.\n\nPrevention: Each service gets its own schema and credentials that cannot SELECT another service's tables. A CI check fails if the checkout repo contains another service's table names. Schema changes run only from the owner's pipeline. Cross-service reads move to events or APIs. The deeper split of an already tangled schema is the expert follow-on: one owner, one writer, strangler the rest.",
+    "followUps": [
+      "How can you tell it was SQL and not the pricing HTTP API? — The slow span is a database command inside checkout, and there is no matching pricing HTTP dependency on that request.",
+      "Is a read replica of the shared database enough? — It removes read load, but the schema is still shared and a migration can still break checkout's assumptions. Ownership is the real fix.",
+      "What do you call services that share tables? — A distributed monolith: many deployables, one data model, and no independent change."
+    ]
+  },
+  {
+    "id": "ms-027",
+    "topicId": "microservices",
+    "title": "Hedging and tail latency",
+    "prompt": "When would you add Polly 8 hedging on a .NET HTTP client, and what load and correctness problems does a hedge create that a retry does not?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "hedging",
+      "polly",
+      "latency"
+    ],
+    "spokenAnswer": "I hedge a read when the tail is dominated by the occasional slow attempt and a second copy is safe. AddHedging sends another attempt after a short delay while the first is still running, and it takes the first success. That is different from a retry, which waits for failure. The cost is overlapping load: a slow dependency turns almost every call into two calls. I only hedge idempotent GETs, I do not also stack AddRetry, and I turn hedging off when the dependency is already saturated. A payment POST is not a hedge candidate.",
+    "explanation": "Tail latency often comes from a few attempts that hit a bad node, a pause, or a cold cache. A hedge fires a second attempt, typically after a delay around the median or a chosen percentile, and cancels the loser. Polly 8 expresses this with AddHedging or AddStandardHedgingHandler. MaxHedgedAttempts and Delay are the knobs. The pipeline still wants an attempt timeout, a circuit breaker, and a total timeout so a hedge cannot run past the caller's budget.\n\nThe failure mode is amplification. If the delay is shorter than normal latency, every request hedges and you double QPS. If the dependency is slow because it is overloaded, the hedge makes it slower. That is why a hedge belongs on a cheap idempotent read such as a catalog lookup, behind a bulkhead, and should be disabled when error rate or latency is already high. Stacking hedging and retry multiplies again: hedges time out and then retry. Pick one.\n\nCorrectness: the two attempts must be the same operation. For a GET, that is natural. For a POST, both attempts can commit unless an idempotency key makes the server treat them as one, and even then parallel hedges are a poor fit. Prefer no hedge and no automatic retry on payment capture. The older v7 Policy API did not have this strategy in the same form; do not invent a hedge by firing two tasks around a v7 retry.",
+    "followUps": [
+      "How is a hedge different from a retry? — A retry starts after a failed attempt. A hedge starts a second attempt while the first is still in flight, to cut the tail.",
+      "What Delay would you avoid? — A delay below typical latency, because then nearly every call sends the hedge and you double the load.",
+      "Can you hedge and retry the same client? — Do not. The load multiplies, and the timeout budget becomes impossible to explain. Choose one strategy."
+    ]
+  },
+  {
+    "id": "ms-028",
+    "topicId": "microservices",
+    "title": "Order a standard resilience pipeline",
+    "prompt": "Write a Polly 8 pipeline for an idempotent catalog GET that includes a total timeout, jittered retry, a circuit breaker, and an attempt timeout. Explain the order.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "polly",
+      "retry",
+      "circuit-breaker",
+      "timeouts"
+    ],
+    "spokenAnswer": "I add the strategies outer to inner in the order the pipeline executes: total timeout, then retry with exponential jitter, then the circuit breaker, then the attempt timeout. The first added strategy is the outermost. The total timeout caps the whole user-facing wait. Each retry gets a fresh attempt timeout. The breaker sees real failures from those attempts and, once open, fails fast. I leave HttpClient.Timeout infinite so it does not fight this pipeline. I do not add hedging on top.",
+    "explanation": "Approach: this matches the shape of AddStandardResilienceHandler, written out so the order is visible. Outermost total timeout of 2 seconds means retries and backoff cannot run past the slice of budget this hop was given. Retry is next, three attempts, exponential delay from 250 milliseconds, UseJitter true, so a blip is retried but a fleet does not align. The breaker is inside the retry: each attempt checks Closed, Open, or HalfOpen. An open breaker rejects cheaply, and those rejections should not be treated as a reason to pound harder; the attempt cap still applies. The innermost attempt timeout of 500 milliseconds stops a single hung TCP call. Half-open remains a trial after BreakDuration, not a guess that catalog recovered.\n\nIf the attempt timeout were outside the retry, one timer would cover every try and the first slow call would cancel the retries you thought you had. If the total timeout were inside the retry, each attempt could legally last the full user budget and the sum would blow the gateway deadline. Order is the design.\n\nThis pipeline is for an idempotent GET. The same registration on a payment POST is a defect even if the code compiles. v7 PolicyWrap could express a similar wrap, and that is the older API; leave it there. Tune the numbers against the real hop budget, not against the framework sample defaults.",
+    "code": "builder.Services.AddHttpClient<CatalogClient>(client =>\n{\n    client.BaseAddress = new Uri(builder.Configuration[\"Catalog:BaseUrl\"]!);\n    client.Timeout = Timeout.InfiniteTimeSpan;\n})\n.AddResilienceHandler(\"catalog\", (pipeline, _) =>\n{\n    // First added is outermost.\n    pipeline\n        .AddTimeout(TimeSpan.FromSeconds(2))\n        .AddRetry(new HttpRetryStrategyOptions\n        {\n            MaxRetryAttempts = 3,\n            Delay = TimeSpan.FromMilliseconds(250),\n            BackoffType = DelayBackoffType.Exponential,\n            UseJitter = true,\n        })\n        .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions\n        {\n            FailureRatio = 0.5,\n            MinimumThroughput = 30,\n            SamplingDuration = TimeSpan.FromSeconds(30),\n            BreakDuration = TimeSpan.FromSeconds(20),\n        })\n        .AddTimeout(TimeSpan.FromMilliseconds(500));\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is the attempt timeout innermost? — So each try, including each retry, gets its own 500 millisecond cap instead of sharing one clock that the first try already spent.",
+      "What does the two-second timeout cover? — The sum of attempts, hedges if you had them, and backoff. It is the hop's slice of the caller's budget.",
+      "When would you call AddStandardResilienceHandler instead? — When its defaults already fit the dependency. Write the pipeline out when you need to show the budget in code review."
+    ]
+  },
+  {
+    "id": "ms-029",
+    "topicId": "microservices",
+    "title": "SNAT ports run out under load",
+    "prompt": "On Azure, outbound calls from the order service start failing at peak with connection errors, while CPU stays near 25 percent and inbound requests are otherwise cheap. How do you investigate and fix it?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "snat",
+      "http-client",
+      "azure"
+    ],
+    "spokenAnswer": "I would treat this as SNAT or ephemeral port exhaustion. Each new outbound connection consumes a port mapping, and a pattern that opens sockets per call, or recycles them every few seconds, runs out of mappings long before CPU does. I would check the Azure SNAT metric and the client errors, then find a new HttpClient per operation or a PooledConnectionLifetime that is far too short. The fix is connection reuse through IHttpClientFactory, a pooled lifetime on the order of minutes, and HTTP/2 to a chatty dependency when the path allows it.",
+    "explanation": "Clarify: I ask which platform hosts the service, App Service, AKS with a NAT gateway, or a VM scale set, how many distinct downstream hosts we call, and whether the errors are connect timeouts or \"cannot assign requested address.\" I ask what changed in client registration recently.\n\nHypotheses:\n- Code constructs HttpClient per call, so every request is a new socket left in TIME_WAIT.\n- PooledConnectionLifetime or HandlerLifetime is a few seconds, so the pool churns TLS handshakes and SNAT ports.\n- Fan-out to many unique partner hosts defeats pooling because each host:port needs its own connections.\n- HTTP/1.1 to a chatty dependency needs one connection per in-flight call, and the NAT gateway's port budget is too small for that concurrency.\n\nDiagnostics: Azure metrics for SNAT connection pending or failed SNAT ports, or the NAT gateway's SNAT connection count, should rise in lockstep with the errors. App Insights dependencies show failures at connect time rather than slow responses after headers. dotnet-counters on System.Net.Http shows current connections and failed requests climbing while CPU stays near 25 percent. On a VM, a socket summary shows a large TIME_WAIT or a spike of outbound connections. Code search for new HttpClient and for lifetimes under a minute.\n\nFix: One typed client per downstream host via IHttpClientFactory. Set PooledConnectionLifetime in minutes, not seconds, so DNS can refresh without throwing ports away. Enable HTTP/2 for internal services that support it so many calls share a connection. Reduce fan-out. If the platform budget is still too small after reuse is correct, raise the NAT gateway port allocation or the App Service outbound plan. Do not \"fix\" this by raising CPU or replica count; more replicas can exhaust SNAT faster.\n\nPrevention: Review forbids per-call HttpClient. A load test at peak outbound concurrency watches the SNAT metric and fails if pending connections grow. Alert on that metric next to HTTP 5xx so the next incident is paged as port exhaustion, not as a mystery timeout.",
+    "followUps": [
+      "Why does more scale make SNAT exhaustion worse? — Each new instance has its own churn. If every call opens a socket, doubling pods doubles the port burn.",
+      "How does HTTP/2 help? — Many requests multiplex on one connection to a given host, so you hold far fewer SNAT mappings for the same QPS.",
+      "What lifetime is a reasonable middle? — On the order of two minutes: short enough to notice DNS changes, long enough to avoid a handshake on every call."
+    ]
+  },
+  {
+    "id": "ms-030",
+    "topicId": "microservices",
+    "title": "A saga instead of one transaction",
+    "prompt": "Checkout must reserve inventory, capture payment, and record the order, and those steps live in three services. Why can't one database transaction cover that, and what pattern do you use instead?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "saga",
+      "consistency",
+      "orchestration"
+    ],
+    "spokenAnswer": "Each service can only commit its own database. A TransactionScope across those databases is a distributed transaction: it couples their availability, locks, and release cycles, which is the thing the split was meant to avoid. I use a saga. Either an orchestrator in checkout tells each service what to do and runs compensations when a later step fails, or each service reacts to events. A compensation is a new business action, such as release reservation or refund, not a rollback of someone else's commit. Every step is idempotent because the saga will retry.",
+    "explanation": "A local ACID transaction stops at the service boundary. Inventory can atomically decrement its own row. It cannot lock the payment row. If you try to enlist all three databases in one distributed transaction, a slow payment holds inventory locks, and none of the three can deploy or fail independently. That is a distributed monolith implemented with MSDTC or a naive TransactionScope.\n\nA saga is a sequence of local transactions with a defined undo path. Orchestration puts the sequence in one place, often the checkout service or a process manager: reserve, then capture, then confirm. If capture fails, the orchestrator sends ReleaseReservation. Choreography spreads the sequence: InventoryReserved is an event, payments consumes it, PaymentCaptured is another event. Orchestration is easier to read for a payment flow. Choreography avoids a central brain but is harder to change and to explain during an incident. Pick one for a given flow and draw it.\n\nCompensations are not rollbacks. The payment commit already happened; the undo is a refund with its own idempotency key. The reservation release must tolerate a duplicate message. Timeouts belong in the saga: if inventory never answers, the orchestrator does not leave a payment authorized forever. It reconciles. The outbox, covered next, is how each local commit and its outgoing message stay in the same local transaction. The messaging topic goes deeper on brokers, inbox dedupe, and poison messages.",
+    "followUps": [
+      "Why is a refund not a rollback? — The capture transaction already committed in the payment database. A refund is a new transaction with its own audit trail.",
+      "When do you prefer an orchestrator? — When the flow has a clear owner and compensations, such as checkout. You want one place that knows which step failed.",
+      "What breaks if a saga step is not idempotent? — A redelivered command reserves a second unit or captures a second charge. The saga retries by design, so duplicate delivery is normal."
+    ]
+  },
+  {
+    "id": "ms-031",
+    "topicId": "microservices",
+    "title": "The outbox at the boundary",
+    "prompt": "The order row commits, then the process crashes before OrderPlaced is published. How do you close that gap without a distributed transaction, at the level of the service boundary?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "outbox",
+      "saga",
+      "messaging"
+    ],
+    "spokenAnswer": "I write the order and an outbox row in the same local database transaction. If the process crashes, the order and the intent to publish either both commit or both roll back. A relay then reads unpublished outbox rows and sends them to the broker, marking them published after the broker accepts them. I do not publish on a separate connection after commit, and I do not publish before commit. Consumers still dedupe. The relay, the inbox, and poison-message handling are the messaging topic; the boundary rule is the single local transaction.",
+    "explanation": "Two resources cannot commit atomically: your SQL database and a broker. The failure window is real. Publish after commit and a crash loses the event; the order exists and nobody ships it. Publish before commit and a crash after the send emits a ghost event for an order that rolled back. A distributed transaction across SQL and the broker recreates the coupling you are trying to leave behind.\n\nThe outbox table lives in the service database. The application inserts the business row and the message payload, including the message id and the W3C trace context captured from Activity.Current, then commits once. A background relay publishes unpublished rows and updates them only after a confirmed send. If the relay crashes after the broker accepts and before the mark, it may send twice. That is why the message id exists and why consumers need an inbox or another dedupe store. At-least-once delivery is the contract.\n\nKeep this answer at the boundary. Do not pretend the outbox removes the need for idempotent consumers, ordering decisions, or a dead-letter path. Those belong with the broker. Do not let another service read your outbox table; it is an implementation detail, not an integration API. If you also need a saga, each saga step uses the same pattern: local state change and outgoing command in one commit.",
+    "followUps": [
+      "Why can the broker still see a duplicate? — The relay can crash after a successful publish and before it marks the row. The consumer must treat the message id as already handled.",
+      "What do you store so traces survive? — The traceparent captured when the business transaction commits, so the consumer can continue the same trace.",
+      "Can another service query the outbox? — No. That would couple them to an internal table. They consume the published message."
+    ]
+  },
+  {
+    "id": "ms-032",
+    "topicId": "microservices",
+    "title": "OpenTelemetry into App Insights",
+    "prompt": "How do you export traces and metrics from an ASP.NET Core service to Application Insights in a current .NET stack, and what should you avoid running beside it?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "opentelemetry",
+      "app-insights",
+      "tracing"
+    ],
+    "spokenAnswer": "I use OpenTelemetry as the API inside the process and the Azure Monitor exporter for Application Insights. AddOpenTelemetry, turn on ASP.NET Core and HttpClient instrumentation, add any ActivitySource the service emits, and call UseAzureMonitor with the Application Insights connection string. Incoming traceparent becomes the operation id, and outgoing HTTP calls become child dependencies on the application map. I do not also install the classic Application Insights SDK. Two exporters double-count and often break correlation.",
+    "explanation": "The 2026 path is OpenTelemetry first. System.Diagnostics.Activity is the span. The Azure.Monitor.OpenTelemetry.AspNetCore package connects that pipeline to Application Insights without a separate proprietary tracking API in your business code. Instrumentation libraries create the spans you would otherwise write by hand: one for the request, one for each HttpClient call, and ones you add for SQL or a custom reservation step.\n\nThat gives you the views an incident needs. The application map shows checkout calling inventory and payments. An end-to-end transaction is one trace id. Failures and dependency duration answer the \"CPU is low but latency is high\" question. Metrics from the same pipeline, including Polly meter instruments if you enable them, show retry rate, circuit state, and timeout rejections next to the traces.\n\nAvoid the classic Microsoft.ApplicationInsights.AspNetCore SDK on the same host. It registers its own modules and telemetry initializers, duplicates requests, and can start a second correlation scheme that does not match W3C traceparent. Pick the OpenTelemetry distro, set APPLICATIONINSIGHTS_CONNECTION_STRING, and sample deliberately: tail-based or a high enough ratio that a rare double-charge is still findable. Sampling that keeps one percent of success and drops errors is a bad default for payments. Propagate the same context on messages, or the map stops at the broker.",
+    "followUps": [
+      "What is the operation id in App Insights? — The W3C trace id, when you are on the OpenTelemetry Azure Monitor path and the caller sent traceparent.",
+      "Why is the classic SDK a problem next to OpenTelemetry? — Both emit request telemetry and both try to own correlation, so the map splits one call into two unrelated operations.",
+      "Which custom spans are worth adding? — A span around a business step that is not already an HTTP or SQL call, such as \"apply pricing rules,\" so a slow pure-CPU step is visible too."
+    ]
+  },
+  {
+    "id": "ms-033",
+    "topicId": "microservices",
+    "title": "Inner hops outlive the gateway",
+    "prompt": "The edge gateway cancels checkout at 1500 milliseconds, but inventory and the warehouse keep working for many seconds and duplicate reservations appear when the shopper retries. How do you untangle the deadlines?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "timeouts",
+      "cancellation",
+      "retry"
+    ],
+    "spokenAnswer": "The inner services are using a default or a very long HTTP timeout, so they never see the gateway's 1500 millisecond budget. Checkout probably starts inventory and then gets cancelled without passing the token, and the shopper's retry starts a second reservation. I would set a shrinking timeout budget, pass CancellationToken on every hop, and make reservation idempotent. Retries inside inventory have to fit inside the slice checkout actually gave it, not inside a 100 second HttpClient default.",
+    "explanation": "Clarify: I ask for the configured timeout on the gateway, checkout's HttpClient, inventory's warehouse client, and whether Polly retries are on. I ask how many reservation rows one shopper click created. I want one trace id from the retry as well as the original.\n\nHypotheses:\n- HttpClient.Timeout is still 100 seconds on the inner clients, so they ignore the gateway deadline.\n- A Polly total timeout is missing, and only a long attempt timeout exists outside an even longer retry.\n- CancellationToken stops at the checkout controller and never reaches SendAsync or the warehouse call.\n- Reservation POST is retried without an idempotency key, so the shopper's second click and the first background call both commit.\n- The budget arithmetic is upside down: warehouse timeout is 10 seconds under an inventory budget of 1 second, so inventory always gives up after the warehouse has already done the work.\n\nDiagnostics: A single trace should show the gateway span ending near 1500 milliseconds while the warehouse child continues. That picture is the bug. Compare client.Timeout and the resilience options in source. Look at reservation ids and idempotency keys in the warehouse log for duplicates tied to one checkout id. Polly telemetry shows retries starting after the parent span has already ended.\n\nFix: Set checkout's total timeout for inventory under the gateway budget, around 800 milliseconds in a 1500 millisecond edge, and inventory's warehouse attempt under that, around 400 milliseconds, with retries only if they still fit. Set HttpClient.Timeout to InfiniteTimeSpan where the pipeline owns the clock. Pass the incoming CancellationToken through. Mint one reservation key per checkout attempt and enforce it in the warehouse. Return 504 Problem Details when the budget is spent instead of leaving the UI spinning.\n\nPrevention: The budget is written next to the client registration and checked in review when anyone adds a retry. A test hosts a slow warehouse and asserts the child call is cancelled when the parent token fires, and a replay test asserts one reservation row.",
+    "followUps": [
+      "What does a healthy trace look like after the fix? — Child spans end before the parent deadline, and a cancelled checkout does not leave a warehouse span running for seconds.",
+      "Why can't inventory use a 10 second timeout if it is willing to wait? — Its caller has already given up and retried. The extra wait is load nobody will read, and it races the retry.",
+      "What status should checkout return when the budget is exhausted? — A 504 problem response with the trace id, not a generic 500 and not a silent retry of a reservation POST."
+    ]
+  },
+  {
+    "id": "ms-034",
+    "topicId": "microservices",
+    "title": "Pass the token and the trace",
+    "prompt": "Show a typed client method that posts a charge, forwards the caller's CancellationToken, and lets W3C traceparent flow. Explain what you deliberately do not generate inside the method.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "cancellation",
+      "traceparent",
+      "idempotency"
+    ],
+    "spokenAnswer": "The method takes the charge and the CancellationToken and passes that token to SendAsync and to the JSON read. The idempotency key comes in on the charge from the application, which saved it before the call. I do not mint a new key here, and I do not invent a new trace id. OpenTelemetry's HttpClient instrumentation copies traceparent from Activity.Current onto the outgoing request. If this method created its own Activity with no parent, payment would show up as a different trace.",
+    "explanation": "Approach: one SendAsync call, token threaded through, key supplied by the caller. HttpCompletionOption.ResponseHeadersRead lets cancellation take effect while the body is still downloading. EnsureSuccessStatusCode is only acceptable if callers map HTTP failures into Problem Details higher up; a payment 409 from a replay should be interpreted by looking at the body or by a dedicated result type, not blindly thrown away.\n\nWhat this method must not do: call Guid.NewGuid for an idempotency key, start a root Activity, or catch OperationCanceledException and turn it into a 500 that Polly will retry. User cancellation ends the attempt. The application decides whether a new user click is a new charge or a replay of the same key. Because a cancel can lose the race with a commit, the server still dedupes on the key.\n\nTrace flow depends on the process actually enabling HttpClient instrumentation and on this call running under the request activity. A background reconciler must restore the stored traceparent onto a new Activity before it calls this method, or the reconcile job will not join the original checkout trace. That restore belongs at the job boundary, not as a random GUID header inside ChargeAsync.",
+    "code": "public async Task<ChargeResult> ChargeAsync(ChargeRequest body, CancellationToken cancellationToken)\n{\n    using var request = new HttpRequestMessage(HttpMethod.Post, \"charges\")\n    {\n        Content = JsonContent.Create(body),\n    };\n    request.Headers.TryAddWithoutValidation(\"Idempotency-Key\", body.IdempotencyKey);\n    using var response = await http.SendAsync(\n        request,\n        HttpCompletionOption.ResponseHeadersRead,\n        cancellationToken);\n    response.EnsureSuccessStatusCode();\n    return (await response.Content.ReadFromJsonAsync<ChargeResult>(cancellationToken))!;\n}",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Who creates body.IdempotencyKey? — The application, once, when the shopper confirms, and it is stored with the order before the first POST.",
+      "How does traceparent get onto the request? — HttpClient instrumentation reads Activity.Current and injects the W3C header. The method does not set it by hand.",
+      "What if this runs on a timer with no activity? — The job extracts the traceparent saved with the outbox or the order and starts a child activity before calling ChargeAsync."
+    ]
+  },
+  {
+    "id": "ms-035",
+    "topicId": "microservices",
+    "title": "Strangler fig, one capability at a time",
+    "prompt": "You have a large monolith and a mandate to move billing out. How do you sequence the work so the business keeps shipping while billing becomes its own service?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "strangler-fig",
+      "migration",
+      "architecture"
+    ],
+    "spokenAnswer": "I put a facade in front of the monolith and move one billing capability behind it, not the whole domain in a branch. Reads can go to the new service first while the monolith is still the writer, or I run the new path in shadow and compare. Then I switch writes once, keep a reconciliation report, and delete the old path only after the new service is the only writer. I do not dual-write forever, and I do not start by sharing the monolith's tables as the permanent design.",
+    "explanation": "A strangler fig grows around the old trunk and replaces it gradually. The facade is usually the existing gateway or a reverse proxy. Routing is by capability: /billing/invoices goes to the new service, everything else stays on the monolith. Feature flags or route percentages let you send one percent, then ten, then all, and reverse the route if the new service misbehaves.\n\nData is the hard part, not the controller. If the new service reads and writes the monolith tables, you have not extracted billing; you have added a hop. Prefer a private billing schema. During the move, either the monolith remains the single writer and publishes changes the new service reads, or the new service becomes the single writer and the monolith reads a copy. Two writers produce the rounding and duplicate-refund bugs that show up in cutover incidents. Shadow mode, where the new service handles a copy of the request and you compare results without returning them, finds those bugs while the monolith still answers the user.\n\nShip the rest of the product on the monolith the whole time. A frozen rewrite branch is how a strangler turns into a multi-year fork. Contract tests lock the facade's expectations. When the old code path has no traffic and the reconciliation report is clean, delete it. Leaving both paths \"just in case\" means every future change is implemented twice.",
+    "followUps": [
+      "Why is a shared table a failed extraction? — Both codebases still couple on one schema, so you cannot change or scale billing without the monolith.",
+      "What is shadow traffic? — The new service executes the same request for comparison, and the user still receives the monolith's response until the comparison is clean.",
+      "When do you delete the monolith path? — After the new service is the only writer, production traffic has been on it, and the reconciliation report shows no meaningful drift."
+    ]
+  },
+  {
+    "id": "ms-036",
+    "topicId": "microservices",
+    "title": "A retried POST charges twice",
+    "prompt": "Shoppers report two card captures for one checkout. Logs show the payment call timing out at three seconds and a Polly retry sending the POST again. Walk through the incident.",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "idempotency",
+      "retry",
+      "payments"
+    ],
+    "spokenAnswer": "The retry treated an unknown outcome as a failure. Payments can capture the card and then lose the response, or finish just after the three-second client timeout. The second POST had no shared idempotency key, so it became a second capture. I would stop automatic retries on that POST, send one key minted before the first attempt, and make payments return the original result when the key is replayed. A timeout stays an unknown until that lookup says otherwise.",
+    "explanation": "Clarify: I ask how many shoppers, whether both captures settled, what the client timeout and MaxRetryAttempts are, and whether an Idempotency-Key header is present on both attempts. I ask if the second attempt used a different key.\n\nHypotheses:\n- The resilience handler retries every HTTP method, including payment POST.\n- The idempotency key is missing, or a handler generates a new GUID per attempt.\n- The server committed at 3.1 seconds and the client gave up at 3.0, so the first capture exists even though the client saw a timeout.\n- A shopper click and the background retry both captured, which is the same bug with two triggers.\n\nDiagnostics: Pair the two payment rows by order id and compare timestamps to the client timeout. Pull both dependency spans. If the header is absent or differs, the server had no way to dedupe. If the key matches and there are still two captures, the server's unique constraint is missing or the check is not in the same transaction as the capture. Polly logs show a retry on HTTP 500 or TimeoutRejectedException for this route. Confirm whether the first server span actually succeeded after the client had gone.\n\nFix: Remove AddRetry from the payment client, or restrict ShouldHandle so this POST is never retried automatically. Mint the key in the checkout transaction before the call and persist it. Payments inserts the capture and the key in one transaction with a unique index, and a conflict reads the original response and returns it. Reconcile the already doubled charges with the payment provider; do not run another blind retry as the cleanup.\n\nPrevention: The payment pipeline is a separate registration from the catalog GET pipeline, reviewed as such. A test times out the client after the server has committed and asserts a replay with the same key returns one capture. Alert on two settled captures for one order id.",
+    "followUps": [
+      "Why is a timeout not a failed charge? — The request may have been processed after the client stopped waiting. Timeout means unknown, not false.",
+      "What if both attempts used the same key and you still see two captures? — The payment service checked the key outside the capture transaction. The unique index has to guard the insert.",
+      "Should checkout retry at all after this fix? — Only by replaying the same key, and preferably from an explicit reconciler, not from a generic HTTP retry strategy."
+    ]
+  },
+  {
+    "id": "ms-037",
+    "topicId": "microservices",
+    "title": "Two checkouts take the last unit",
+    "prompt": "Two checkout requests both read that one unit is left for a SKU, and both commit a sale. What race is that, what does the shopper see, and how should the inventory service stop it?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "race-conditions",
+      "inventory",
+      "consistency"
+    ],
+    "spokenAnswer": "That is a check-then-act race, a lost update. Both transactions read available equals one, both decide the sale is allowed, and both write. One shopper is oversold: they get a confirmation for stock you do not have. The inventory service has to make the decision inside its own database with an atomic conditional update, such as decrement where available is at least the quantity, and treat zero rows updated as a conflict. A lock in the checkout process cannot cover the inventory process. Retries of the reserve call need an idempotency key so the winner is not charged twice for the same reservation.",
+    "explanation": "Clarify: I ask whether both orders show confirmed, whether the two requests overlapped in time, which service read the quantity, and whether a replica was used for the read. I ask if reservation is a separate call from the sale.\n\nHypotheses:\n- Application code reads available, checks it in memory, then issues an unconstrained update. Two transactions interleave between the read and the write.\n- The read used a replica that had not seen a recent decrement, so both callers thought the unit was free.\n- Checkout itself subtracts quantity by calling a shared table from two services, so there is no single owner to lock the row.\n- A unique constraint exists but the code catches the exception and still confirms the order.\n\nDiagnostics: Inventory logs for that SKU show two reserve operations with overlapping timestamps and a final available quantity below zero, or a second order without a matching decrement. The SQL text is a SELECT followed by a later UPDATE without a version predicate. Transaction isolation and the connection string show a readable secondary used for the check. Traces of both checkouts share the SKU and both end in success.\n\nFix: One statement in the inventory database does the business rule: update the row set available = available - @qty where sku = @sku and available >= @qty, and require one row affected. If zero rows are affected, return a 409 Problem Details and do not confirm. Optimistic concurrency with a row version is the same idea. Do this in the owning service only. Publish the reservation through the outbox after that local commit so payment does not run for a reservation that rolled back.\n\nPrevention: A test runs two reserves in parallel for the last unit and expects one success and one conflict. Review rejects a check in C# followed by an update that does not repeat the predicate. Checkout is not allowed a connection string to the inventory tables. The reserve endpoint requires an idempotency key so the winner's retry does not take a second unit.",
+    "followUps": [
+      "Why can't checkout lock the row for inventory? — The row lives in another service's database. A lock across the network is a distributed transaction, which couples the two services again.",
+      "What does the shopper who loses see? — A 409 problem, not a confirmation. The UI can offer a back-in-stock path instead of shipping an oversell.",
+      "How does a replica cause the same bug? — Both reads miss the latest decrement. The decision read has to be the writer database, inside the same statement as the update."
+    ]
+  },
+  {
+    "id": "ms-038",
+    "topicId": "microservices",
+    "title": "Probes that do not kill a drain",
+    "prompt": "Show the ASP.NET Core health-check endpoints and the numeric probe budgets for live, ready, and startup, and explain how they behave during a rolling deploy.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "kubernetes",
+      "health-checks",
+      "graceful-shutdown"
+    ],
+    "spokenAnswer": "Startup gets a long budget so a migration can finish. Readiness hits /health/ready and is allowed to fail when the database is down or the pod is draining. Liveness hits /health/live, on a slower period, and only fails when the process is wedged. During a deploy, a stopping pod fails readiness and leaves the endpoints list, while liveness stays green so Kubernetes does not restart it mid-drain. terminationGracePeriodSeconds stays longer than the app's shutdown timeout.",
+    "explanation": "Approach: three HTTP probes against the paths MapHealthChecks already split by tag. The startup probe's failureThreshold times periodSeconds is the boot budget; liveness does not run until startup succeeds, so a 40 second migration is not a deadlock. Readiness period is short enough to pull a bad pod out quickly, and timeoutSeconds is short so a stuck probe does not consume threads. Liveness is slower and does not call the database.\n\nOn a rolling update the new pod stays out of service until readiness passes, which means it has finished startup and can reach its required dependency. The old pod receives SIGTERM, the app marks readiness unhealthy on ApplicationStopping, and the endpoints controller removes it. In-flight requests finish inside the grace period. If liveness and readiness were the same URL, the drain would look like a dead process and Kubernetes would kill it immediately.\n\nThese numbers are a starting point for a service that boots in under a minute and should leave rotation within about 10 seconds of a real failure. Tune them from the deploy you actually have. A probe path that requires auth will always fail; allow anonymous on the health routes.",
+    "code": "const int startupPeriodSeconds = 5;\nconst int startupFailureThreshold = 24; // about 120 seconds before liveness is armed\nconst int readinessPeriodSeconds = 5;\nconst int readinessFailureThreshold = 2;\nconst int livenessPeriodSeconds = 20;\nconst int livenessFailureThreshold = 3;\nconst int terminationGracePeriodSeconds = 45;\n\nbuilder.Services.AddHealthChecks()\n    .AddCheck(\"self\", () => HealthCheckResult.Healthy(), tags: [\"live\", \"startup\"])\n    .AddCheck(\"dependencies\", readyCheck, tags: [\"ready\", \"startup\"]);\n\napp.MapHealthChecks(\"/health/live\", new HealthCheckOptions\n{\n    Predicate = check => check.Tags.Contains(\"live\")\n});\napp.MapHealthChecks(\"/health/ready\", new HealthCheckOptions\n{\n    Predicate = check => check.Tags.Contains(\"ready\")\n});\napp.MapHealthChecks(\"/health/startup\", new HealthCheckOptions\n{\n    Predicate = check => check.Tags.Contains(\"startup\")\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is the startup failure threshold so high? — 24 periods of 5 seconds is about two minutes of boot budget, so a migration can finish before liveness is armed.",
+      "What fails readiness during shutdown? — A check that watches ApplicationStopping and returns unhealthy, while the live check keeps returning healthy.",
+      "Why leave terminationGracePeriodSeconds above the host shutdown timeout? — So Kubernetes does not SIGKILL until ASP.NET Core has had its ShutdownTimeout to finish in-flight work."
+    ]
+  },
+  {
+    "id": "ms-039",
+    "topicId": "microservices",
+    "title": "Half-open becomes a stampede",
+    "prompt": "After a dependency outage the circuit breakers on 400 pods all leave the open state at the same moment and the dependency falls over again. What did the half-open transition do wrong?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "circuit-breaker",
+      "half-open",
+      "retry"
+    ],
+    "spokenAnswer": "Half-open was treated like a timer that declares the dependency healthy, so every pod sent real traffic the moment BreakDuration elapsed. Half-open is supposed to be a trial. One probe, or a very small number, should decide whether to close. If that probe fails, the breaker opens again without the rest of the fleet piling on. I would also jitter the break duration so 400 pods do not start their trials on the same millisecond, and I would keep retries from multiplying each trial.",
+    "explanation": "Clarify: I ask how many callers, whether they share one breaker or one per pod, what BreakDuration is, and whether the recovery spike was full production QPS or a short burst. I ask if UseJitter is set on the breaker cooldown or only on retries.\n\nHypotheses:\n- Each pod has its own breaker, they all opened together, and they all hit HalfOpen together when the same break duration ended.\n- The half-open implementation, or a homegrown one, closes the circuit on the timer instead of on a successful trial, so the next instant is full traffic.\n- The trial is allowed, but retry plus hedge means each \"single\" probe is several calls, times 400 pods.\n- A load balancer sent the trials to one cold instance that then died, and the breakers closed anyway because they only looked at a local timeout that had not fired yet.\n\nDiagnostics: Breaker state metrics, Closed, Open, and HalfOpen, transition in unison across pods at the end of BreakDuration. Dependency QPS shows a vertical spike at that timestamp, then errors, then the breakers open again. Traces for that second show many first-calls-after-open, not one probe. Compare with Polly's HalfOpen behavior: a trial call is supposed to be in flight while other calls fail fast. If your metric shows hundreds of downstream calls per pod during half-open, the pipeline is not actually holding them.\n\nFix: Confirm AddCircuitBreaker is the Polly 8 strategy and that callers do not bypass it with a second HttpClient. Add jitter to the break duration so pods do not align. Keep half-open as a trial: if you need a manual ramp, do that in the load balancer or with a concurrency limiter set very low until error rate settles, then raise it. Do not close the circuit in code because \"20 seconds passed.\" Disable hedging on this client during the incident.\n\nPrevention: A game day opens the breaker and asserts downstream QPS during the following break duration stays near the probe rate, not the full fleet rate. Alert when HalfOpen is immediately followed by a QPS multiple of replica count. Document for the team that the timer only permits the trial; the trial result is the decision.",
+    "followUps": [
+      "What should other calls do while one trial is in flight? — Fail fast or wait locally. They should not each send their own probe to the recovering dependency.",
+      "Why jitter the break duration? — So 400 independent breakers do not enter half-open on the same tick and turn 400 trials into a burst.",
+      "What metric proves the fix? — Downstream QPS during half-open stays close to the number of probes, and the breaker returns to Open if those probes fail."
+    ]
+  },
+  {
+    "id": "ms-040",
+    "topicId": "microservices",
+    "title": "Library resilience versus a mesh",
+    "prompt": "Someone proposes removing Polly from the .NET clients because the service mesh will retry and time out. What do you keep in the process, and what can the mesh own?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "service-mesh",
+      "polly",
+      "timeouts"
+    ],
+    "spokenAnswer": "The mesh can own coarse transport retries, mTLS, and a default request timeout for hop-to-hop HTTP. I still keep a Polly 8 pipeline inside the process for anything that depends on the operation: no retry on a payment POST, an idempotency key, a per-dependency bulkhead, and a total timeout that matches this service's budget rather than a cluster-wide default. Two retry layers stack. If both the mesh and Polly retry three times, one user click becomes nine outbound calls. I pick one retry owner per route and I write it down.",
+    "explanation": "A service mesh sees TCP or HTTP at the sidecar. It does not know that this POST captures a card, that the GET is safe to hedge, or that recommendations may be shed while payments may not. Those are application decisions, and they belong in the typed client's ResiliencePipeline where the code review can see them. The mesh is a good place for mutual TLS, traffic splitting for a strangler route, and a backstop timeout so a forgotten client cannot wait for 100 seconds.\n\nThe dangerous overlap is retry and timeout. A mesh retry of a request that Polly already retried multiplies load and can duplicate a POST the mesh thinks is a generic 503. A mesh timeout that is shorter than the application's total timeout cancels work the application intended to finish; a mesh timeout that is longer does nothing useful. Configure one layer as the authority for each route. For .NET-to-.NET calls I prefer the application pipeline, because AddResilienceHandler sits next to the idempotency header and the CancellationToken, and I set the mesh to observe and secure, not to retry that route.\n\nv7 Policy objects scattered in business code are not an argument for a mesh. They are an argument for moving those calls to a v8 pipeline on the typed client, one place per dependency, which is also easier to delete later if a specific route really does move to the mesh.",
+    "followUps": [
+      "What is the load if both layers retry three times? — Each of the mesh's attempts can trigger the application's three, so one call fans out far beyond either setting. Assume they stack until you prove they do not.",
+      "What should the mesh still do if Polly owns retries? — Identity, mTLS, route splits, and a generous backstop timeout that should almost never be the first timer to fire.",
+      "Where do you record the decision? — On the client registration and the mesh route: which layer retries, which layer times out, and which methods are excluded."
+    ]
+  },
+  {
+    "id": "ms-041",
+    "topicId": "microservices",
+    "title": "Probe a service with a trace header",
+    "prompt": "Write the C# request that calls the order service readiness endpoint with a W3C traceparent and a correlation header, and say what you expect to compare in the logs.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "tracing",
+      "correlation-id",
+      "health-checks"
+    ],
+    "spokenAnswer": "I send an HttpClient GET to the ready endpoint with a traceparent I generated and an X-Correlation-ID set to that same trace id. I expect the access log or App Insights to store that trace id, and I expect the response to echo the correlation id. If the service starts a new trace and ignores the header, this call will not join the ticket the caller already has. Readiness should answer quickly and must not depend on a slow downstream call.",
+    "explanation": "Output: a short HttpClient call that prints response headers and throws on HTTP errors. The traceparent value is version 00, a 32 hex trace id, a 16 hex parent span id, and flags 01 meaning sampled. X-Correlation-ID repeats the trace id so a log search by the business header and a trace search by the W3C id land on the same request. Reading the response headers shows whether the service echoes the correlation id. EnsureSuccessStatusCode keeps a 503 from looking like a successful probe.\n\nThis is a diagnostic, not a synthetic that proves the whole checkout path. Readiness should stay cheap. If this call hangs, the ready check is doing too much and will flap under kubelet timeouts. After the call, search Application Insights or the log store for 4bf92f3577b34da6a3ce929d0e0e4736. You want one request and, if the check fans out, child spans with the same trace id. A second unrelated GUID in the logs means the service minted its own correlation id and dropped yours.\n\nDo not point this pattern at a payment POST. Replaying a charge from a shell is how incidents get worse. For a write, use a dedicated test key and the idempotency header from the application, not an ad hoc request from a laptop against production.",
+    "code": "using var request = new HttpRequestMessage(\n    HttpMethod.Get,\n    \"https://orders.internal/health/ready\");\nrequest.Headers.TryAddWithoutValidation(\n    \"traceparent\",\n    \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\");\nrequest.Headers.TryAddWithoutValidation(\n    \"X-Correlation-ID\",\n    \"4bf92f3577b34da6a3ce929d0e0e4736\");\n\nusing var response = await client.SendAsync(request);\nresponse.EnsureSuccessStatusCode();\nforeach (var header in response.Headers)\n    Console.WriteLine($\"{header.Key}: {string.Join(\",\", header.Value)}\");",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "What does the 01 flag mean? — The trace is sampled, so exporters should keep it rather than drop it as unsampled.",
+      "Why echo the correlation id on the response? — The caller can confirm the server recorded the id they will paste into the ticket.",
+      "What if App Insights shows a different operation id? — The app ignored traceparent and started a root activity. Fix the W3C listener and the OpenTelemetry instrumentation."
+    ]
+  },
+  {
+    "id": "ms-042",
+    "topicId": "microservices",
+    "title": "A deploy cuts off live checkouts",
+    "prompt": "During a rolling deploy, shoppers see connection resets for a few seconds even though the new pods pass health checks. In-flight payment calls are left in an unknown state. How do you approach it?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "graceful-shutdown",
+      "kubernetes",
+      "idempotency"
+    ],
+    "spokenAnswer": "The old pods are leaving the rotation too late or dying too early. Either readiness stays healthy after SIGTERM so traffic still arrives, or terminationGracePeriodSeconds is shorter than shutdown and Kubernetes SIGKILLs in-flight requests. Payment calls that were cut off are unknown, not failed, so a shopper retry can double-capture unless the idempotency key is in place. I would fail readiness on ApplicationStopping, give the process a grace period longer than HostOptions.ShutdownTimeout, and reconcile payments by key rather than by blindly retrying.",
+    "explanation": "Clarify: I ask how long the reset window is, whether it lines up with SIGTERM on the old ReplicaSet, what terminationGracePeriodSeconds and ShutdownTimeout are, and whether the resets are on new requests or on requests already in progress. I ask if preStop exists.\n\nHypotheses:\n- Readiness does not watch ApplicationStopping, so endpoints still include the terminating pod.\n- There is no preStop delay, and the process starts refusing connections before the endpoints controller has propagated.\n- Grace period is 10 seconds and shutdown timeout is 30, so SIGKILL wins.\n- Liveness fails during drain and Kubernetes restarts the pod instead of letting it finish.\n- In-flight POSTs are retried by the mesh or by Polly with a new idempotency key.\n\nDiagnostics: Kubernetes events and the pod status timeline show SIGTERM then SIGKILL sooner than the app logs \"shutdown complete.\" Access logs on the old pod show new requests after ApplicationStopping. The ingress or service endpoint list still contains the pod IP at that time. Payment traces end without a status at the kill timestamp, and a second capture appears with the shopper retry. Compare terminationGracePeriodSeconds to the host shutdown setting in configuration.\n\nFix: Mark readiness unhealthy when stopping, keep liveness healthy, and add a short preStop sleep so endpoints drop first. Set ShutdownTimeout to the drain you need, for example 25 seconds, and terminationGracePeriodSeconds above it, for example 45. Pass cancellation only after the grace window, not at the instant of SIGTERM. Confirm payment retries reuse the stored idempotency key. Replay unknown captures through reconciliation, not through another unkeyed POST.\n\nPrevention: A deploy test asserts no new requests hit a pod after it starts stopping, and in-flight requests either complete or cancel inside the grace period. The payment pipeline stays separate from any mesh retry. Graceful shutdown is part of the rollout checklist next to the probe YAML.",
+    "followUps": [
+      "Why a preStop sleep? — Endpoint removal is not instant. A few seconds lets kube-proxy stop sending before Kestrel begins to shut down.",
+      "What do you do with a capture whose response was killed? — Look it up by the original idempotency key and settle to that result. Do not create a new charge.",
+      "Should drain fail liveness? — No. A failed liveness probe during SIGTERM restarts the pod and makes the cutoff sharper."
+    ]
+  },
+  {
+    "id": "ms-043",
+    "topicId": "microservices",
+    "title": "Put the strategies in budget order",
+    "prompt": "You have a concurrency limit, a total timeout, jittered retry, a circuit breaker, and an attempt timeout for one idempotent client. In which order should they wrap, and what bug does the wrong order create?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "polly",
+      "bulkhead",
+      "timeouts",
+      "circuit-breaker"
+    ],
+    "spokenAnswer": "Outermost is the bulkhead, then the total timeout, then retry with jitter, then the circuit breaker, then the attempt timeout next to the HTTP call. In Polly 8 the first strategy you add is the outermost, so that is the registration order. The bulkhead holds one permit for the whole operation. The total timeout is the hop budget. Each retry gets its own attempt timeout and a breaker check. If you put the attempt timeout outside the retry, the first slow try consumes the only clock and the retries never really run. If you put the bulkhead inside the retry, one user click takes a permit per attempt and can fill the bulkhead with its own retries.",
+    "explanation": "Composition is the design, not a list of features. A concurrency limiter outside everything means \"this user request occupies one slot of capacity for this dependency,\" which is what you sized. Retries happen inside that slot. A limiter inside the retry means three attempts can hold three permits, so your measured concurrency no longer matches the limiter and a retry storm fills the bulkhead faster than the QPS chart suggests.\n\nThe total timeout must wrap the retry, including backoff sleeps. That is the number you subtract from the caller's budget. The attempt timeout must sit inside the retry so attempt two gets a fresh 500 milliseconds. The breaker sits where each attempt is judged: inside the retry, outside the attempt timeout, matching AddStandardResilienceHandler. An open circuit then fails an attempt cheaply. Half-open still means a trial call, and that trial is also inside the bulkhead so a recovery probe cannot bypass the permit limit.\n\nTwo clocks you must not add casually: HttpClient.Timeout left at 100 seconds, which lets work continue after the pipeline gave up, and a mesh timeout that is shorter than the total timeout, which cancels the pipeline from the outside. Set the client timeout to infinite when this pipeline is the authority. Do not insert AddHedging beside AddRetry; hedging replaces the retry layer and doubles in-flight calls inside the same permit if you are not careful. v7 PolicyWrap could nest the same way, and it remains the older API. New registrations use ResiliencePipeline only. Write the hop budget in a comment next to the totals so the next edit to MaxRetryAttempts has to redo the arithmetic.",
+    "followUps": [
+      "What fails if the breaker is outside the retry? — You can choose that on purpose so an open circuit skips retries entirely. Know which one you built. The standard handler keeps the breaker inside the retry.",
+      "How do you check the order in code review? — Read Add order top to bottom as outer to inner, then sketch one slow call and one open-circuit call against that sketch.",
+      "Where does a user CancellationToken sit? — It cancels the whole pipeline from the outside, and it must not be classified as a retriable attempt timeout."
+    ]
+  },
+  {
+    "id": "ms-044",
+    "topicId": "microservices",
+    "title": "Stale pools and port exhaustion",
+    "prompt": "After a scale-up, some pods call dead downstream IPs while others fail to open any socket, and Azure shows SNAT pressure. CPU is about 22 percent. How can DNS recycling and connection churn be failing at the same time?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "dns",
+      "snat",
+      "sockets-http-handler"
+    ],
+    "spokenAnswer": "Two client configurations are in play, or one configuration is thrashing. Long-lived handlers with an infinite PooledConnectionLifetime keep sockets to dead pod IPs, which looks like stale DNS. Somewhere else, or on the same handler, a very short lifetime or a new HttpClient per call burns SNAT ports and new calls fail to connect at all. CPU stays low because both failures wait on the network. I would inventory every AddHttpClient registration, set recycle on the order of minutes, reuse connections, and only then decide whether the NAT gateway needs more ports.",
+    "explanation": "Clarify: I ask how many distinct typed clients and custom handlers exist, what PooledConnectionLifetime and HandlerLifetime are set to on each, whether any code still does new HttpClient, and whether the downstream Service endpoints just changed. I ask which Azure SNAT graph is hot and whether the dead-IP errors and the port errors are the same pods.\n\nHypotheses:\n- One singleton SocketsHttpHandler has the default infinite pooled lifetime, so those pods stick to old endpoints after the scale event.\n- Another client sets PooledConnectionLifetime to a few seconds, or constructs a client per request, so SNAT mappings grow until new connects fail.\n- Both settings were applied together: infinite handler lifetime was copied from a blog, and a five-second pooled lifetime was added \"so DNS stays fresh,\" which recycles too aggressively under this QPS.\n- HTTP/1.1 fan-out to many hosts multiplies the port cost of that short lifetime.\n\nDiagnostics: Split errors into connection-refused or reset to specific old IPs versus local port allocation failures. The first set identifies the stale pool; socket tables or packet captures show the retired addresses. The second set lines up with the SNAT pending metric. Read every ConfigurePrimaryHttpMessageHandler. dotnet-counters on System.Net.Http shows a high connection churn rate next to failed connects, with CPU near 22 percent. Compare pod age: old pods fail to old IPs, new pods fail on SNAT if the platform budget was already spent by the churn.\n\nFix: One pattern for every service client. IHttpClientFactory, no per-call HttpClient, PooledConnectionLifetime around two minutes, and do not also rotate handlers every few seconds. Use HTTP/2 where the dependency supports it. Deploy and recycle the pods that still hold the bad pools. If SNAT remains hot after churn drops, increase the NAT gateway allocation. Do not shorten the lifetime further to \"clear the stale IPs faster.\"\n\nPrevention: A startup assertion or architecture test lists handler options and fails on infinite pooled lifetime combined with a singleton handler, and fails on any lifetime under 30 seconds. The SNAT metric is alerted next to dependency failures. A scale game day deletes downstream pods and expects recovery inside one recycle window without a SNAT climb.",
+    "followUps": [
+      "Why is a five-second pooled lifetime dangerous at this QPS? — Every connection is thrown away and rehandshaken, so each call spends a SNAT port and a TLS handshake instead of reusing a socket.",
+      "Why did new pods and old pods fail differently? — Old pods still held pooled connections to dead IPs. New pods had no pool yet and lost the race for the remaining SNAT ports.",
+      "What is the single setting pair you want? — Factory-managed handlers, and a pooled connection lifetime of a couple of minutes so DNS moves and sockets are still reused."
+    ]
+  },
+  {
+    "id": "ms-045",
+    "topicId": "microservices",
+    "title": "One payment key across attempts",
+    "prompt": "This delegating handler sets an idempotency key on every payment send. What bug appears once a retry or a hedge wraps the handler, and how should the key be created instead?",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "idempotency",
+      "polly",
+      "payments"
+    ],
+    "spokenAnswer": "The handler mints a new GUID on each send. A Polly retry or a second attempt runs SendAsync again, so the payment service sees a different Idempotency-Key and captures the card twice. The key has to be created once when the shopper confirms, stored with the order, and copied unchanged onto every attempt. The handler may forward a key that is already there. It must not replace one. The server needs a unique index on that key inside the same transaction as the capture.",
+    "explanation": "Bug: Guid.NewGuid inside SendAsync ties the key to the HTTP attempt, not to the business operation. AddRetry, a shopper retry, and AddHedging all cause another send. Removing the old header and writing a new one is worse than omitting a key, because it looks intentional and still fails to dedupe. A hedge that clones the request and then hits this handler produces two keys in parallel, which is a double capture even without a timeout.\n\nThe key belongs in the application transaction that decides to charge. Persist it before the first POST so a process crash can replay the same value. Pass it on ChargeRequest into the typed client, which sets the header once when it builds the HttpRequestMessage. A delegating handler that only adds the header when it is missing is acceptable if the message is reused and nobody strips the header. A handler that always replaces it is not.\n\nOn the server, insert the payment and the key in one transaction. A unique violation means another request won the race; load that row and return the original Problem Details or the original success body, including the same authorization id. Do not catch the violation and insert again. Polly v8 retries stay off this route until that test exists. v7 Policy retries have the same bug if they re-enter this handler; the older API is not a workaround.",
+    "code": "protected override Task<HttpResponseMessage> SendAsync(\n    HttpRequestMessage request,\n    CancellationToken cancellationToken)\n{\n    request.Headers.Remove(\"Idempotency-Key\");\n    request.Headers.TryAddWithoutValidation(\"Idempotency-Key\", Guid.NewGuid().ToString(\"n\"));\n    return base.SendAsync(request, cancellationToken);\n}",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Where is the correct place to mint the key? — In the checkout transaction, before the HTTP call, stored on the order attempt and reused for every replay.",
+      "What does the payment unique index protect? — Two in-flight requests with the same key cannot both insert a capture. The loser returns the winner's result.",
+      "Does a hedge share one HttpRequestMessage safely? — Only if both attempts carry the same key and the server dedupes. This handler makes the hedge actively unsafe."
+    ]
+  },
+  {
+    "id": "ms-046",
+    "topicId": "microservices",
+    "title": "Twelve services, one release train",
+    "prompt": "You inherited twelve services that share one SQL server, call each other synchronously on the user path, and ship in a lockstep Friday deploy. How do you prove it is a distributed monolith, and what do you extract first?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "distributed-monolith",
+      "strangler-fig",
+      "database-per-service"
+    ],
+    "spokenAnswer": "I would show that they cannot change independently: a schema lock or a failed deploy in one stops the others, and a user click waits on a chain of synchronous calls. That is a distributed monolith. I would not rewrite all twelve. I would pick one capability with a clear owner and a painful coupling, give it a private schema, move callers to its API or events, and use a strangler route so the old path can die. I would ban new cross-service SQL and new distributed transactions immediately, before the extraction is finished.",
+    "explanation": "Clarify: I ask who can deploy one service on a Tuesday without the others, whether any service has a connection string to another's tables, how many synchronous hops a checkout trace shows, and whether TransactionScope or a shared dbo schema is in use. I ask which coupling caused the last incident.\n\nHypotheses:\n- Shared tables and shared credentials are the real coupling; the twelve deployments are a diagram.\n- A mandatory synchronous chain means latency and availability are the product of every hop, so teams are afraid to deploy alone.\n- A distributed transaction spans two of the databases, so locks and the transaction coordinator join their failure domains.\n- There is no contract test, so the Friday deploy is the integration test.\n\nDiagnostics: Traces of one checkout with hop count and the critical path. A repository search for foreign connection strings, cross-database queries, and TransactionScope. The release calendar: if the pipeline deploys a bundle, record that as evidence. SQL ownership: multiple services' migrations altering the same table. Incident history where a pricing migration stalled orders, which is the shared-database symptom.\n\nFix: Freeze new coupling with a review rule. Choose the first seam by pain and clarity, not by what is easiest to copy into a new repo. Give that service a private schema, an API, and an outbox for the events others need. Strangle traffic at the gateway. Keep one writer during the move. Delete the old reads when the reconciliation is clean. Leave the other eleven alone until this one can deploy on its own and the trace is shorter.\n\nPrevention: Architecture fitness checks fail a build that references another service's tables. Contract tests run on the provider pipeline so the Friday bundle is no longer the first integration. A timeout budget and a breaker exist on the remaining synchronous calls so one slow neighbor cannot pin the whole chain while you extract it. Deep broker design stays in the messaging topic; here the decision is the boundary and the single writer.",
+    "followUps": [
+      "What evidence is stronger than a architecture slide? — A trace with many mandatory hops, a shared table in two repos, and a deploy pipeline that releases them as a set.",
+      "Why not split all twelve in one program? — You would freeze feature work and guess every boundary. One extracted service that deploys alone teaches the real seams.",
+      "What do you ban on day one? — New cross-service SQL, new distributed transactions, and new synchronous hops on the user path that do not carry a timeout budget."
+    ]
+  },
+  {
+    "id": "ms-047",
+    "topicId": "microservices",
+    "title": "Compensation is a new transaction",
+    "prompt": "A checkout saga reserves inventory and then payment capture fails. What exactly do you run next, and which failure modes still remain if you think of that step as a database rollback?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "saga",
+      "compensation",
+      "idempotency"
+    ],
+    "spokenAnswer": "I run a compensating command, ReleaseReservation, as its own local transaction in inventory, with its own idempotency key. The reservation row was already committed; nothing can roll it back from checkout. If the release message is lost, the orchestrator retries it. If it is delivered twice, the second release is a no-op. If payment actually captured and the timeout lied, I must not release and also refund blindly; I reconcile the payment by its idempotency key first, then compensate only the branches that truly committed. A saga timeout has to decide, not wait forever.",
+    "explanation": "People say \"rollback the order\" and then design a TransactionScope. That only works inside one database. Inventory's commit is durable before payment even starts. The undo is a business operation: put the unit back, audit who released it, and publish ReservationReleased. That operation can fail, timeout, or race with a warehouse pick that already took the unit. Those cases are explicit saga branches, not an exception handler that hopes the first transaction aborts.\n\nThe orchestrator stores the saga state: reservation id, payment idempotency key, and the step it believes it is on. Every command includes a key so retries are safe. The outbox on both sides keeps \"state changed\" and \"command sent\" in one local commit. If the orchestrator crashes after payment returns 201 and before it records that fact, the restart must query payment by key rather than capture again. Unknown is a state. Treating unknown as failed is how you refund a charge that never happened, or release stock and also leave a capture in place.\n\nChoreography does not remove this. If there is no orchestrator, each service still needs a timeout and a compensation event, and someone has to notice a reservation that never received PaymentCaptured or ReservationReleased. Draw the states, including \"payment unknown\" and \"release failed,\" and put an alert on sagas that sit in those states past the budget. The messaging topic covers poison messages and inbox tables. This answer stops at the business state machine and the rule that compensation commits forward.",
+    "followUps": [
+      "What do you do when payment times out? — Mark the saga payment-unknown, look up the idempotency key, and only then refund or release. Do not start a second capture.",
+      "How do you make release safe to retry? — Give it a key and make a second release of the same reservation id return success without changing stock again.",
+      "Where does the outbox sit in this flow? — In each service, so the reservation commit and the ReservationHeld message share one local transaction. The broker is not enlisted in that commit."
+    ]
+  },
+  {
+    "id": "ms-048",
+    "topicId": "microservices",
+    "title": "A worked three-hop time budget",
+    "prompt": "Write a concrete timeout budget for a checkout that must answer within 1500 milliseconds at the gateway, calling inventory and then the warehouse, including at most one retry. Explain the arithmetic.",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "timeouts",
+      "retry",
+      "cancellation"
+    ],
+    "spokenAnswer": "The gateway hard-stops at 1500 milliseconds. Checkout keeps about 200 milliseconds for its own work and gives inventory a total timeout of 800. Inventory keeps about 150 and gives the warehouse an attempt timeout of 400, with one retry only if that second attempt still fits inside the 800. It does not. So the warehouse gets a single 400 millisecond attempt and no retry, unless we drop the attempt to 250 and still leave room for backoff. Every hop passes the CancellationToken so a fired budget actually stops the child.",
+    "explanation": "Output: a budget you can paste into a design note and then into Polly options. The numbers are deliberate and smaller than the gateway at every hop. Checkout's total timeout of 800 milliseconds is the outer AddTimeout on the inventory client. The attempt timeout on that client must be lower again if checkout retries, and this sketch gives checkout zero retries so the 800 millisecond total is also the attempt. Inventory's warehouse client gets one attempt of 400 milliseconds and zero retries, because two 400 millisecond attempts plus jitter already exceed the 800 millisecond allowance once inventory spends 150 locally.\n\nThe arithmetic that fails review: three retries of one second under an 800 millisecond budget. Those retries will never run; the total timeout will cancel them, and the warehouse may still have started work. If product requires a warehouse retry, the attempt timeout has to shrink first, for example 200 milliseconds times two tries plus a jittered backoff, and you re-check that the sum is under 650 milliseconds so inventory's local work still fits. Write that sum down next to MaxRetryAttempts.\n\nHttpClient.Timeout is infinite on these clients so the 100 second default cannot keep the warehouse working after the gateway has returned 504 to the shopper. The token from the incoming request is linked to these deadlines. Idempotency on the reservation still matters, because a cancel at 400 milliseconds can lose the race with a warehouse commit.",
+    "code": "var gatewayBudget = TimeSpan.FromMilliseconds(1500);\nvar checkoutLocal = TimeSpan.FromMilliseconds(200);\nvar inventoryTotal = TimeSpan.FromMilliseconds(800);\nvar inventoryLocal = TimeSpan.FromMilliseconds(150);\nvar warehouseAttempt = TimeSpan.FromMilliseconds(400);\nvar remainder = inventoryTotal - inventoryLocal - warehouseAttempt; // 250 ms\n\nvar secondAttemptFits = warehouseAttempt * 2 <= inventoryTotal - inventoryLocal;\nvar maxRetryAttempts = secondAttemptFits ? 1 : 0; // 800 ms does not fit, so 0\n\ninventoryClient.Timeout = Timeout.InfiniteTimeSpan; // pipeline owns the clock\nawait warehouseClient.SendAsync(request, cancellationToken);",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is the rejected alternative worse than no retry? — The second attempt starts work the caller will not wait for, and it still cannot finish inside the budget.",
+      "What do you change first if the warehouse usually takes 700 milliseconds? — The design, not the gateway timeout. A 700 millisecond dependency cannot sit under a 400 millisecond slice without a cache or a different flow.",
+      "Who enforces the 1500 millisecond edge? — The gateway. Inner totals exist so inner work stops earlier, not so the edge can be relaxed."
+    ]
+  },
+  {
+    "id": "ms-049",
+    "topicId": "microservices",
+    "title": "Traces stop at the broker",
+    "prompt": "Application Insights shows the checkout request and then nothing, even though a consumer processes OrderPlaced and sometimes fails. The HTTP path is traced. Where did the context go, and how do you join the consumer back onto the same trace?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "opentelemetry",
+      "traceparent",
+      "outbox"
+    ],
+    "spokenAnswer": "The publish crossed a process boundary without W3C context. HTTP instrumentation injected traceparent on REST calls, but the message to the broker was only a business payload, so the consumer started a new root trace. I would store traceparent with the outbox row at commit time, put it on the broker message, and have the consumer extract it and start a child activity before it does work. Then the failing consumer span shows up under the original checkout operation id. I would not run the classic App Insights SDK beside the OpenTelemetry exporter while fixing this, or the map will split again.",
+    "explanation": "Clarify: I ask whether the gap is only on asynchronous flows, whether HTTP dependencies from checkout still appear, which broker we use, and whether any message header already contains traceparent. I ask if the consumer has OpenTelemetry enabled at all.\n\nHypotheses:\n- The outbox payload was serialized from the domain event only, and Activity.Current was not captured at commit.\n- A publisher in a background relay starts with no activity, so even a live Activity at the controller is gone by the time the broker send happens. Context has to be saved at the original commit.\n- The consumer starts a new Activity with default root behavior and never calls the propagator extract.\n- Sampling drops the consumer, or a second classic SDK creates a different operation id so the search by checkout trace id misses it.\n\nDiagnostics: Compare a checkout trace id with consumer logs for the same order id. If the consumer log has a different trace id, extraction is missing. Inspect a raw message: absence of traceparent or Diagnostic-Id is the bug. Read the outbox insert and confirm the column list. In the consumer, a breakpoint or a log of Activity.Current.ParentSpanId should point at the producer span once the fix is in. Confirm one exporter, the Azure Monitor OpenTelemetry distro, not also the classic SDK.\n\nFix: When writing the outbox row inside the business transaction, capture the W3C traceparent from Activity.Current. The relay copies that header onto the broker message unchanged. The consumer uses the OpenTelemetry propagator to extract it and starts a consumer span as a child, then does its work under that activity. HTTP calls from the consumer will then continue the same trace. Keep the message id for dedupe; the trace id is not an idempotency key.\n\nPrevention: A contract test or a pipeline check fails if a published integration message has no traceparent. A synthetic checkout asserts that the consumer span's trace id equals the HTTP request's trace id in App Insights. Sampling rules keep error spans. Document that background relays must restore saved context because they no longer run on the request thread.",
+    "followUps": [
+      "Why capture context at the outbox insert and not at the relay send? — The relay runs later on another thread, often with no Activity. The request's trace id has to be stored while it still exists.",
+      "Is the trace id enough to dedupe the consumer? — No. Use the message id or an inbox. Traces are for diagnosis. Redelivery is normal.",
+      "What does a joined trace look like in App Insights? — One operation id from the checkout request through the dependency send and into the consumer span that handles OrderPlaced."
+    ]
+  },
+  {
+    "id": "ms-050",
+    "topicId": "microservices",
+    "title": "Hedging doubles a slow dependency",
+    "prompt": "A catalog client started hedging at 300 milliseconds to cut tail latency. During a partial slowdown, catalog QPS nearly doubled, p95 got worse, and the circuit never opened because most hedged calls eventually succeeded. What do you change?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "hedging",
+      "circuit-breaker",
+      "bulkhead"
+    ],
+    "spokenAnswer": "The hedge delay is inside normal latency once the dependency slows, so almost every call sends a second request. Those extra calls are the load that makes catalog slower, and because they still return 200, the breaker sees successes and stays Closed. I would turn hedging off for the incident, then keep it only when recent latency says the first attempt is an outlier. I would add a per-client bulkhead so catalog cannot consume every socket, and I would not stack AddRetry on top of AddHedging. This client must stay a GET.",
+    "explanation": "Clarify: I ask what Delay and MaxHedgedAttempts are, what catalog's median latency was when hedging was added, and what it was during the incident. I ask whether retry is also configured, and what the breaker counts as failure.\n\nHypotheses:\n- Delay of 300 milliseconds is below the slowed median, so the hedge fires on almost every call and QPS doubles.\n- Hedged calls succeed, just slowly, so FailureRatio never rises and the circuit stays Closed while latency collapses.\n- Retry plus hedge multiplies a third time when the hedged attempts hit the attempt timeout.\n- The catalog bulkhead is missing, so this client takes connections checkout also needs. That last one may be a separate incident if payments share the pool.\n\nDiagnostics: Catalog request rate split by a header or a span attribute that marks hedged attempts. If hedged attempts approach primary attempts, the delay is too aggressive for current latency. Polly metrics for hedge count and breaker state: HalfOpen and Open stay near zero while p95 climbs. Compare catalog CPU and queue length with the doubled QPS. A trace of one logical GET shows two overlapping dependency spans. Confirm the method is GET; if a POST was hedged, stop and look for duplicate side effects immediately.\n\nFix: Disable AddHedging or AddStandardHedgingHandler on this client until catalog is healthy. Set Delay from a measured percentile of healthy latency, not a constant copied from a sample, and skip the hedge when a latency or error gauge says the dependency is already degraded. Put a concurrency limiter around the client. Keep the breaker, but do not expect it to save a pure latency incident if you only count HTTP 500. Consider a timeout as a failure so a slow success still counts against the breaker once it exceeds the attempt budget. Remove retry from this pipeline if hedging remains.\n\nPrevention: A load test injects 500 millisecond catalog latency and asserts caller QPS does not double. The hedge ratio is a dashboard next to p95. Review forbids hedging on non-idempotent routes and forbids AddRetry in the same pipeline. v7 Policy is not used to \"add one more retry\" around the hedge.",
+    "followUps": [
+      "Why did the circuit stay closed? — The hedged calls returned success, so a breaker that only scores transport errors had nothing to open on.",
+      "What Delay is safer? — One that sits near a high percentile of healthy latency, so only the tail hedges, and a gate that disables hedging when that percentile blows out.",
+      "What is the first incident action? — Turn the hedge off and confirm catalog QPS drops back toward the logical request rate before you tune anything else."
+    ]
+  },
+  {
+    "id": "ms-051",
+    "topicId": "microservices",
+    "title": "A rename that mocks still passed",
+    "prompt": "The payment provider renamed unitPrice to price and shipped. Every consumer unit test stayed green because the mocks were updated locally in the provider repo only, and production checkouts failed. How should the pipeline have caught it?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "contract-tests",
+      "pact",
+      "scenario"
+    ],
+    "spokenAnswer": "The provider verified nothing but its own mocks. The consumer that is actually in production still expects unitPrice, and that expectation lives in a pact the provider pipeline should have verified before merge. PactNet, or the equivalent, publishes the consumer contract to a broker; the provider build runs those interactions against its real endpoints and fails when price replaced unitPrice. An OpenAPI breaking-change check is a useful second gate, and neither one is replaced by a mock that the provider team edited in the same pull request.",
+    "explanation": "Clarify: I ask whether a pact broker exists, whether the consumer pact was published from the consumer's main branch, and whether the provider pipeline has a verify step or only unit tests. I ask if an OpenAPI diff ran. I ask which consumers are still on the old field in production.\n\nHypotheses:\n- Consumer tests use hand-written mocks, so they test the mock the consumer team has not updated yet. Provider tests use a new mock. Nothing runs both sides.\n- A pact exists but verification is nightly or optional, so the rename merged at noon and shipped at one.\n- The provider verified an old pact from a feature branch and not the pact tagged as deployed in production.\n- The change was labeled non-breaking because both fields were temporarily present in a sample, then the old field was removed in the same release.\n\nDiagnostics: Read the provider pipeline for a pact verify or a contract test task. Read the broker for the consumer version currently deployed and the expectations on unitPrice. Reproduce the failing response with the production payload and confirm the consumer deserializer drops the amount when price arrives and unitPrice is absent. Check whether a compatibility window, emitting both fields, was skipped.\n\nFix: Roll forward by emitting unitPrice again until the consumer ships, or roll back the provider. Do not ask every shopper to wait for a follow-up deploy if you can restore the field the deployed consumer reads. Then make provider verification a required check against the pacts of deployed consumers. Publish consumer pacts on main. Fail the build on an unexpected body, a renamed field, or a changed status code. Add an OpenAPI diff for the public surface. If the rename is real, ship the consumer first against a provider that emits both names, then remove unitPrice in a later provider release.\n\nPrevention: Required pact verification on the provider pull request, using deployed consumer versions, not only the provider's feature branch. A compatibility policy for renames: add the new field, migrate consumers, then remove the old one. Mocks stay in unit tests for logic, and they are not the release gate. Semantic changes, such as currency units, belong in the pact example so a schema-only diff cannot be the only guard.",
+    "followUps": [
+      "Why did updating the provider's mocks hide the bug? — Those mocks are not the consumer running in production. They were edited by the same people who renamed the field.",
+      "Which pact version must the provider verify? — The one published by the consumer that is currently deployed, not a branch nobody has shipped.",
+      "How do you rename a field safely? — Emit both names, move consumers, confirm with the new pact, then remove the old name in a later release."
+    ]
+  },
+  {
+    "id": "ms-052",
+    "topicId": "microservices",
+    "title": "A pact the provider must satisfy",
+    "prompt": "Write a C# consumer-driven contract example for the price quote the checkout service depends on, and say how the provider build should use it.",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "contract-tests",
+      "json",
+      "pact"
+    ],
+    "spokenAnswer": "The document is the interaction checkout needs: a GET for a SKU that returns 200 and a body with sku, unitPrice, and currency. The provider build downloads this pact, or one published to the broker from checkout's pipeline, and replays it against a test host of the pricing service. If pricing renames unitPrice or returns 204, verification fails in the pricing pull request. Checkout's own unit mocks can still exist; they are not this file, and they do not get edited by the pricing team.",
+    "explanation": "Output: a minimal pact-style interaction. The consumer name and provider name make the broker assignment obvious. The request is the quote GET checkout actually sends. The response fixes the status and the fields the deserializer requires. Matching rules in a real PactNet test would allow any SKU string and a numeric unitPrice; this example keeps the expected shape readable in review.\n\nThe provider does not hand-edit this file to go green. Checkout's CI publishes it when checkout's contract test runs. Pricing's CI verifies the deployed consumer version. A failure names the missing field, which is the conversation starter for a compatibility window, not a reason to weaken the matcher until the test passes. Include the error interaction you depend on, such as a 404 problem document, if checkout branches on it. A happy path alone would miss a rename of the problem type.\n\nThis does not start both services, so it will not catch a timeout budget bug, an auth mismatch, or a stale DNS incident. Keep a thin smoke test for those. It also does not prove idempotency of a payment POST; that is a different test with a repeated key. What it does prove is the boundary that mocks keep getting wrong: the bytes the running consumer expects.",
+    "code": "var interaction = new\n{\n    Consumer = new { Name = \"checkout\" },\n    Provider = new { Name = \"pricing\" },\n    Description = \"a quote for a known sku\",\n    Request = new { Method = \"GET\", Path = \"/quotes/SKU-17\" },\n    Response = new\n    {\n        Status = 200,\n        Headers = new Dictionary<string, string>\n        {\n            [\"Content-Type\"] = \"application/json\"\n        },\n        Body = new { Sku = \"SKU-17\", UnitPrice = 12.5m, Currency = \"USD\" }\n    }\n};",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Who is allowed to change unitPrice in this file? — The checkout team, by changing the consumer test and publishing a new pact. Pricing learns about it when verification fails or when they agree a new interaction.",
+      "What does verification actually run? — Pricing's real endpoint on a test host, fed by the pact, not a mock the pricing pull request constructed.",
+      "Which production bug does this not catch? — A slow pricing dependency, a bad certificate, or a retry that double-posts. Those are resilience tests, not contract tests."
+    ]
+  },
+  {
+    "id": "ms-053",
+    "topicId": "microservices",
+    "title": "One limiter starves payments",
+    "prompt": "Recommendations and payments share one outbound concurrency limit of 200. Recommendations slows to eight seconds and occupies most of the permits. Payments starts timing out and its circuit opens even though the payment service is healthy. What do you redesign?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "bulkhead",
+      "circuit-breaker",
+      "isolation"
+    ],
+    "spokenAnswer": "The shared bulkhead turned a slow optional dependency into a payment outage, and the payment breaker told the truth about what it could see: its calls were timing out while they waited for permits. I give each typed client its own limiter, its own breaker, and its own pipeline. Recommendations gets a small pool and sheds work when it is full, because the page can render without it. Payments gets a dedicated pool sized from checkout concurrency, a timeout inside the checkout budget, and a breaker that opens only on payment failures. I do not let recommendations retries consume payment permits.",
+    "explanation": "A single limiter is simpler until the dependencies have different shapes. Recommendations is slow, optional, and high fan-out. Payments is fast, mandatory, and unsafe to retry casually. Sharing 200 permits means the slow call's in-flight time dominates occupancy: eight seconds times a high arrival rate fills the pool with recommendations, and payment attempts wait until their attempt timeout fires. The payment circuit then opens on those timeouts. Half-open trials also wait on the same pool, so the breaker cannot close even after recommendations recovers, or it flaps. Operators see a payment incident. The payment service's own golden signals are fine.\n\nSplit the pipelines. Recommendations: a small AddConcurrencyLimiter, a short queue, a short timeout, hedging only if it is still a GET and the delay is outside healthy latency, and a fallback that returns an empty list when the limiter rejects. Payments: a separate limiter whose rejection is a hard 503, no hedge, no generic retry, an idempotency key, and a breaker whose sample is payment HTTP failures and payment timeouts, not time spent queued behind another dependency. The outermost strategy on each pipeline is that pipeline's own limiter, outside retry, so attempts do not multiply permits.\n\nWatch the right metrics or you will merge them again during the next cleanup. Queue length and rejection count per client name, breaker state per client name, and dependency duration per host. An alert on payment breaker open should not page the recommendations runbook. SocketsHttpHandler.MaxConnectionsPerServer is a backstop per host, not a substitute for the application limiter, because the wait inside the socket handler is harder to attribute. Polly v7's BulkheadAsync could split the same way; if you still have one shared Policy, replace it with two v8 pipelines rather than wrapping both clients in a second limiter.",
+    "followUps": [
+      "Why did the payment breaker open if payments was healthy? — Checkout never reached payments in time. The attempts timed out in the shared queue, and the breaker scored those timeouts.",
+      "What should recommendations do when its own limiter is full? — Return the core response without recommendations. Do not wait on the payment budget.",
+      "How do you size the payment limiter? — From checkout's real in-flight concurrency at peak, plus a small queue, and you alert on rejection before you raise it."
+    ]
+  },
+  {
+    "id": "ms-054",
+    "topicId": "microservices",
+    "title": "Dual writes drift during cutover",
+    "prompt": "Billing was extracted behind the gateway. Reads come from the new service, but writes still go to the monolith and a job copies them back. A refund is off by one cent between the two stores. How do you handle the incident and the design?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "strangler-fig",
+      "consistency",
+      "migration"
+    ],
+    "spokenAnswer": "Two writers, or a writer plus a lossy copy, will drift, and rounding is a classic way they drift. I would stop the argument about which cent is \"right\" by picking one writer, reconcile the affected refunds against that source, and shut the second write path. The strangler should have switched writes once, with the new service owning the billing schema, and kept the monolith as a reader or not at all. A permanent copy job is not an extraction. I would also check that the gateway is not still sending a slice of writes to the monolith.",
+    "explanation": "Clarify: I ask which system the user-facing refund API treats as authoritative, whether any client still posts to the monolith, how the copy job maps money, and how many refunds disagree. I ask whether the job is bidirectional. I want the contract the new service claims to honor.\n\nHypotheses:\n- Dual write: the gateway or the UI posts to both, and one side rounds half-up while the other uses banker's rounding or a different currency scale.\n- The monolith is still the writer and the copy job drops or rescales a field, so reads from the new service disagree with the system that charged the card.\n- Both directions copy, so a later edit ping-pongs and the cent flips.\n- A retry without an idempotency key applied the refund twice on one side only.\n\nDiagnostics: Take one refund id and lay the monolith row, the new service row, the copy job's log, and the card processor record on one timeline. The first writer to commit, and any second write, will show up there. Compare scale and rounding in the mapping code. Gateway access logs show whether both routes still receive POSTs. If the card processor matches the monolith and the API reads the new service, the user sees a cent the bank does not, which is the customer-facing bug.\n\nFix: Freeze one side as the writer for refunds today, the side that matches the processor, and stop the other write. Repair the drifted rows from the processor record, not by running the copy job again. Then finish the strangler step: billing schema owned by the new service, one write API, gateway route at 100 percent, monolith path deleted or reduced to a read-only compatibility window with a shutdown date. Emit both old and new response fields if consumers still need them, verified by the consumer pact, rather than keeping two writers so old and new stay \"in sync.\"\n\nPrevention: Cutover checklist says single writer before read traffic moves, plus a reconciliation report that pages on any difference above zero for money. Shadow mode compares results without a second commit. Contract tests lock the refund payload, including currency scale. Idempotency keys on the refund POST stop a retry from applying a second cent-level change. No shared billing table as the long-term integration.",
+    "followUps": [
+      "Why is a copy job not good enough? — It is a second pipeline with its own bugs and delay. Money cannot tolerate a permanent reconciliation tax when one writer would remove it.",
+      "Which store wins for the repair? — The one that matches the card processor for that refund. The other store is updated to agree, then demoted.",
+      "When can the monolith billing code be deleted? — After it receives no writes, reads have moved, the reconciliation report is clean, and the compatibility window you promised has ended."
+    ]
+  },
+  {
+    "id": "ms-055",
+    "topicId": "microservices",
+    "title": "Hedging wired onto a payment POST",
+    "prompt": "Review this payment client registration. What failure mode does the resilience pipeline create, and what should the pipeline contain instead?",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "hedging",
+      "polly",
+      "payments"
+    ],
+    "spokenAnswer": "AddHedging and AddRetry are both wrapped around a POST that captures money. A hedge sends a second capture while the first is still running, and the retry sends more if either attempt times out. Without a single idempotency key shared by every attempt, and a server that enforces it, this double-charges. I would delete the hedge and the retry from this client. I would keep one attempt timeout inside the checkout budget, a circuit breaker so a dead payment service fails fast, and the idempotency key on the request for the shopper's explicit replay. Catalog GETs can hedge. Payments cannot.",
+    "explanation": "Bug: hedging assumes a duplicate in-flight call is harmless and that the loser can be cancelled. A payment POST is not harmless, and cancellation does not uncapture a card that already committed. Stacking AddRetry outside that, which is what happens when retry is added first and is therefore outermost, multiplies again: each hedged attempt can time out and be retried. UseJitter does not fix a duplicate side effect; it only spreads the duplicates out. HttpClient.Timeout left at the default can also outlive the checkout budget, so a \"failed\" UI still has captures in flight.\n\nThe replacement pipeline for this typed client is small. One attempt timeout under the hop budget, for example well below the gateway's 1500 milliseconds. A circuit breaker with a real sample, so HalfOpen is a trial and not a flood of new captures. No AddRetry, no AddHedging, no AddStandardHedgingHandler. The idempotency key is set once by checkout and forwarded unchanged. If product wants automatic recovery, a reconciler looks up that key and replays the same header; it does not register a generic HTTP retry.\n\nLeave the catalog client on its own registration where jittered retry or a carefully gated hedge is allowed because the GET is idempotent. Do not \"simplify\" by attaching one shared resilience handler to every typed client. v7 Policy.WrapAsync of a retry and a bulkhead would be the older API and would still be wrong on this POST if it retried. The method, not the framework version, decides whether a second attempt is safe.",
+    "code": "builder.Services.AddHttpClient<PaymentClient>(client =>\n{\n    client.BaseAddress = new Uri(builder.Configuration[\"Payments:BaseUrl\"]!);\n})\n.AddResilienceHandler(\"payments\", (pipeline, _) =>\n{\n    pipeline.AddRetry(new HttpRetryStrategyOptions\n    {\n        MaxRetryAttempts = 3,\n        UseJitter = true,\n    });\n    pipeline.AddHedging(new HttpHedgingStrategyOptions\n    {\n        MaxHedgedAttempts = 2,\n        Delay = TimeSpan.FromMilliseconds(300),\n    });\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "What remains on the payment pipeline after the fix? — An attempt timeout inside the checkout budget, a circuit breaker, and no retry or hedge. The idempotency key travels with the request.",
+      "Why is jitter not the fix? — Jitter changes timing. It does not stop a second POST from capturing the card when the key is missing or different.",
+      "Where is hedging still reasonable? — On an idempotent read such as a catalog GET, with a delay at the healthy tail, a bulkhead, and no retry stacked beside it."
+    ]
+  }
+]
