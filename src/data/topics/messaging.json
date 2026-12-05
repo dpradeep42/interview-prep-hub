@@ -1,0 +1,947 @@
+[
+  {
+    "id": "mq-001",
+    "topicId": "messaging",
+    "order": 1,
+    "title": "Why a .NET API publishes an event",
+    "prompt": "When would you put RabbitMQ or Kafka between two .NET services instead of calling the second service over HTTP, and what delivery failure are you accepting?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "messaging",
+      "dotnet",
+      "rabbitmq",
+      "kafka"
+    ],
+    "spokenAnswer": "I publish an event when the order API should commit its own database work and let billing, email, and the warehouse catch up on their own. An HTTP call ties their latency and their outages to the shopper's request. A broker gives me a buffer, a retry path, and a way to add a consumer without redeploying the API.\n\nThe contract I accept is at-least-once delivery. A crash after the consumer writes a row and before it acknowledges produces a duplicate, so every handler has to be safe to run twice. I tell the business we have a durable handoff and an idempotent consumer. I do not tell them the broker gives exactly-once email.",
+    "explanation": "A synchronous HTTP call is the right tool when the caller needs the answer to finish the user request, such as a price check or a payment authorization. It is a poor fit when the caller only needs to record that something happened and several other services need to react. Messaging turns that notification into a record the broker holds until a consumer takes it.\n\nFor a .NET lead the split is practical. The API owns a local SQL Server transaction. Work that can lag by seconds goes to RabbitMQ or Kafka. The user gets a response once that local transaction has committed and the message is durable. Billing can be down without failing checkout, as long as the broker is still accepting publishes.\n\nDurability is not exactly-once. RabbitMQ and Kafka both redeliver when a consumer dies after the side effect and before the ack, and a publisher retry after a timeout can send the same fact twice. The idempotency lives in the consumer, usually as an inbox row committed in the same database transaction as the business write.\n\nThe operating cost is real. You now have topology, lag, poison messages, and a schema to evolve. A hosted consumer has to stop taking new work on shutdown, finish or nack what it already took, and carry a correlation id in the headers so a trace still crosses the async gap.",
+    "followUps": [
+      "When is HTTP still the better call? — When the caller cannot finish the user request without the response, or when a lost call is cheaper than running a broker.",
+      "What do you put in the message body? — An id, a type, a version, a correlation id, and the facts the consumer cannot cheaply re-read. Keep the payload small.",
+      "How do you trace the handoff in .NET? — Copy the trace context onto the message headers and start a new span in the consumer so the async gap shows up in the trace."
+    ]
+  },
+  {
+    "id": "mq-002",
+    "topicId": "messaging",
+    "order": 2,
+    "title": "Direct, topic, and fanout exchanges",
+    "prompt": "How do RabbitMQ direct, topic, and fanout exchanges decide which queues receive a message, and when would you pick each one in a .NET system?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "exchanges",
+      "routing",
+      "dotnet"
+    ],
+    "spokenAnswer": "An exchange receives the publish and routes it. A queue stores it. The binding is the rule that connects the two.\n\nA direct exchange delivers only when the routing key equals the binding key, which is what I use for a small set of known events such as order.created. A topic exchange matches patterns: a star is one word, a hash is zero or more words, so billing can bind to order.* while audit binds to hash. A fanout ignores the routing key and copies the message to every bound queue, which is the right shape for a handful of independent listeners that all need the same event.",
+    "explanation": "Publishers do not write straight to a business queue in a design I would defend. They publish to an exchange with a routing key, and bindings decide the fan-out. That keeps the publisher from knowing every downstream queue name.\n\nDirect is an equality check. The default exchange is a direct exchange whose routing key is the queue name, which is convenient for a quick prototype and a poor contract once more than one service cares. I use a named direct exchange when the set of routing keys is small and stable.\n\nTopic is the workhorse for event names that look like order.created and order.cancelled. The binding order.* receives both. The binding order.created receives one. The star matches exactly one dot-separated word, and the hash matches zero or more. I keep the key scheme documented, because a typo still publishes successfully and then matches nothing.\n\nFanout is how I notify several consumers that should not compete. Competing consumers belong on one queue with several .NET workers. Fanout is several queues, one per service, each with its own workers. Headers exchanges exist for routing on header values, and I reach for them only when the routing key is the wrong axis.",
+    "followUps": [
+      "What does the default exchange do? — It is a direct exchange. Publishing with a routing key equal to a queue name delivers to that queue.",
+      "When is fanout the wrong tool? — When only one of several workers should handle each message. That is a single queue with competing consumers.",
+      "How many words does a star match? — Exactly one segment between dots. A hash matches zero or more segments, including none.",
+      "Where do you document the routing keys? — Next to the topology code that declares the exchange and the bindings, and in the publisher's contract tests."
+    ]
+  },
+  {
+    "id": "mq-003",
+    "topicId": "messaging",
+    "order": 3,
+    "title": "Queues, bindings, and routing keys",
+    "prompt": "What is the difference between a RabbitMQ queue, a binding, and a routing key, and who owns each one when several .NET services share a broker?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "queues",
+      "bindings",
+      "topology"
+    ],
+    "spokenAnswer": "The queue is the buffer a consumer reads from. The exchange is where the publisher writes. The binding is the link, and the routing key is the string the publisher sets and the binding matches.\n\nI let the publishing service own the exchange and the key scheme. I let each consuming service own its queue and its bindings, so billing can add a binding without asking the order API to change. The queue is durable, the messages are persistent, and the consumer acks only after its own database commit.",
+    "explanation": "A queue holds messages in order and hands each one to a consumer. Several bindings can feed one queue, and one exchange can feed many queues. Deleting a queue deletes its messages. Deleting a binding only stops new traffic; messages already queued stay there.\n\nOwnership matters once more than one team shares the virtual host. If the order service declares billing's queue, every topology change becomes a cross-team deploy. The publisher declares the exchange idempotently at startup. The consumer declares its queue, its dead-letter settings, and its bindings. Both sides can declare the exchange; RabbitMQ treats an identical declare as a no-op and rejects a declare that conflicts.\n\nDurable is a property of the queue and the exchange. Persistent is a property of the message. You need both if a broker restart should keep the message. A durable queue full of transient messages still loses those messages on restart.\n\nSome queue arguments, including the dead-letter exchange, are fixed at creation. Changing them on a live queue returns a precondition failure. Topology changes of that kind are a migration: declare the new queue, move consumers, drain or shovel, then retire the old one.",
+    "followUps": [
+      "Can one queue have two bindings? — Yes. A billing queue can bind to order.created and order.cancelled on the same exchange.",
+      "Who should declare the queue? — The consuming service, together with its dead-letter arguments and its bindings.",
+      "What does a conflicting declare do? — RabbitMQ raises a precondition failure if the existing exchange or queue was declared with different durable flags or arguments."
+    ]
+  },
+  {
+    "id": "mq-004",
+    "topicId": "messaging",
+    "order": 4,
+    "title": "Kafka topics, partitions, keys, and order",
+    "prompt": "How do Kafka topics, partitions, and message keys work together, and what ordering guarantee can a .NET consumer actually rely on?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "kafka",
+      "partitions",
+      "ordering",
+      "keys"
+    ],
+    "spokenAnswer": "A topic is a named log split into partitions. A partition is an append-only sequence. The message key decides the partition, so every event for the same key stays on the same partition and keeps its order there.\n\nI do not promise order for the whole topic. Two customers are free to land on different partitions and be consumed in parallel. If I need order for one order id, that order id is the key. If I publish with a null key, I have chosen not to care which partition I get.",
+    "explanation": "Consumers in one group split the partitions between them. That is the unit of parallelism. Adding consumers past the partition count does not add throughput, because a partition has one owner inside the group.\n\nThe default partitioner hashes the key. Same key, same partition, including across producer restarts, until someone changes the partition count. Increasing partitions changes the mapping for new messages, so a key can start landing on a different partition than its history. Old records stay where they were. A consumer that assumed one ordered stream per key is then reading two streams.\n\nNull keys do not round-robin one record at a time on modern clients. The sticky partitioner batches them onto one partition and then switches, which is good for throughput and useless for per-entity order.\n\nInside a partition, records are ordered by offset. Across partitions there is no global order, even if the timestamps look sorted. If the business needs a total order for one aggregate, the key has to be that aggregate's id, and the consumer must process that partition one record at a time.",
+    "followUps": [
+      "What happens if you add partitions? — New messages for an existing key can hash to a different partition. Treat a partition-count change as a contract change.",
+      "Does a timestamp give you global order? — No. Timestamps are metadata. Order is the offset sequence inside a single partition.",
+      "How do you scale a keyed topic? — Add partitions only with a plan for the key mapping, then add consumers up to the new partition count."
+    ]
+  },
+  {
+    "id": "mq-005",
+    "topicId": "messaging",
+    "order": 5,
+    "title": "Manual acknowledgements on a work queue",
+    "prompt": "What is the difference between automatic and manual acknowledgement in RabbitMQ, and when should a .NET consumer ack, nack, or reject a delivery?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "manual-ack",
+      "dotnet",
+      "consumers"
+    ],
+    "spokenAnswer": "Automatic ack removes the message from the broker as soon as it is written to the socket. If the worker dies while handling it, the message is gone. I use that only for telemetry I can lose.\n\nFor billing I use manual ack. I ack after the SQL transaction commits. A transient failure gets a nack with requeue so another worker can try. A poison payload gets a nack with requeue false so a dead-letter exchange can park it. I ack on the same channel that delivered the message, and I never ack and then skip the work.",
+    "explanation": "The delivery tag is a channel-local integer. basic.ack, basic.nack, and basic.reject must run on the channel that received the delivery. A tag from before a reconnect is meaningless. The multiple flag acks every outstanding delivery up to that tag, which widens the amount of work you will reprocess if you crash just after.\n\nrequeue true puts the message back on the queue, often immediately. That is correct when SQL was briefly unavailable. It is an infinite loop when the payload itself throws. requeue false is the path into a dead-letter exchange if the queue was declared with one.\n\nAuto-ack also disables the useful meaning of prefetch, because the broker has already forgotten the message and has nothing unacked to count. Manual ack is what makes prefetch a limit on how much work sits in the client.\n\nOn shutdown I stop consuming, finish handlers that are inside their database transaction when the drain timeout allows, and nack the rest with requeue true. Acking during ApplicationStopping and then letting the process die is a lost message.",
+    "followUps": [
+      "What does requeue true do to a bad payload? — It returns the message to the queue immediately, so the same consumer or another one throws again until you stop the loop.",
+      "Can you ack from a different channel? — No. Delivery tags belong to the channel that delivered the message.",
+      "When is auto-ack acceptable? — For lossy signals such as debug telemetry, where a crash may drop a message and nobody replays it."
+    ]
+  },
+  {
+    "id": "mq-006",
+    "topicId": "messaging",
+    "order": 6,
+    "title": "Competing consumers on one queue",
+    "prompt": "How do competing consumers share a RabbitMQ queue, and how is that different from a Kafka consumer group when you scale a .NET worker?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "competing-consumers",
+      "kafka",
+      "scaling"
+    ],
+    "spokenAnswer": "Competing consumers are several .NET workers subscribed to the same queue. RabbitMQ gives each message to one of them. That is how I scale billing throughput without publishing the event twice.\n\nOrder across those workers is gone. If one order's events must stay in sequence, I do not put competing consumers on that queue. Kafka looks similar and is stricter: inside a group, a partition belongs to one consumer, so parallelism is the partition count, not the number of pods I felt like starting.",
+    "explanation": "On RabbitMQ the queue is the unit of competition. Two healthy consumers both get messages. A slow one with a large prefetch can still hoard work it has not acked, so fairness is a prefetch setting, not a hope.\n\nA poison message with requeue true will bounce between the workers and burn the whole pool. Scaling out does not contain that failure. A dead-letter path and a delivery limit do. With a single active consumer, the standby does not take messages, which is a different feature used when you want a hot spare and in-queue order.\n\nOn Kafka, two members of one group do not split a partition. The extra member sits idle until you add partitions. Two groups, by contrast, each get a full copy of the log. That is fan-out, not competition. I keep the words apart in design reviews because teams mix them up and then cannot explain their lag.\n\nEither way the handler stays idempotent. Competition plus redelivery means two workers can both see the same message over time, just not at the same moment while the first one still holds it unacked.",
+    "followUps": [
+      "Does adding RabbitMQ consumers keep order? — No. Messages are distributed across the workers. Order needs one active consumer or a partition key elsewhere.",
+      "Why can a Kafka consumer sit idle? — The group assigns partitions, and a member with no partition assignment receives nothing until the count of partitions grows.",
+      "What spreads work fairly on RabbitMQ? — A modest prefetch so one worker cannot hold thousands of unacked messages while others starve."
+    ]
+  },
+  {
+    "id": "mq-007",
+    "topicId": "messaging",
+    "order": 7,
+    "title": "Declare a durable topic binding",
+    "prompt": "Show how a .NET startup path should declare a durable topic exchange, a durable billing queue, and the binding for order.created. What does this snippet still leave out?",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "rabbitmq",
+      "dotnet",
+      "bindings",
+      "topology"
+    ],
+    "codeLanguage": "csharp",
+    "code": "channel.ExchangeDeclare(\n    exchange: \"orders\",\n    type: ExchangeType.Topic,\n    durable: true,\n    autoDelete: false);\n\nchannel.QueueDeclare(\n    queue: \"billing.orders\",\n    durable: true,\n    exclusive: false,\n    autoDelete: false,\n    arguments: null);\n\nchannel.QueueBind(\n    queue: \"billing.orders\",\n    exchange: \"orders\",\n    routingKey: \"order.created\");\n",
+    "spokenAnswer": "At startup I declare the exchange, the queue, and the binding, and I treat an identical declare as success. The exchange is durable and not auto-delete. The queue is durable, not exclusive, and not auto-delete. The binding key is order.created.\n\nThis is the minimum that survives a broker restart only if publishers also mark messages persistent. It still has no prefetch, no manual-ack consumer, no dead-letter exchange, and no publisher confirms. I add those before this queue carries real orders.",
+    "explanation": "Approach: declare topology idempotently when the host starts, from the service that owns each object. ExchangeDeclare and QueueDeclare are safe to repeat when the flags match what is already on the broker. A mismatch, such as adding a dead-letter argument later, throws a precondition failure and the process should fail startup rather than publish into a surprise topology.\n\nDurable on the exchange and the queue stores the metadata. Persistent on each message stores the body. The snippet sets only the metadata. The publisher still has to set delivery mode persistent, or a restart drops the payload.\n\narguments is null, so there is no x-dead-letter-exchange, no message TTL, and no quorum queue type. Those arguments belong on the first declare. Changing them later means a new queue and a migration, not an in-place edit.\n\nOn RabbitMQ.Client 6 this channel is an IModel from CreateModel. On client 7 it is an IChannel from CreateChannel. Either way this declare runs on one thread at startup, then publishers and consumers take their own channels. The declare itself is not the concurrency story.",
+    "followUps": [
+      "What happens if the queue already exists with different arguments? — The declare fails with a precondition error. Startup should stop so you do not run against the old definition.",
+      "Does durable alone keep the messages? — No. Publishers also have to set the message persistent, or a restart drops the bodies.",
+      "Where should the dead-letter argument go? — On QueueDeclare the first time the queue is created, before the queue holds production traffic."
+    ]
+  },
+  {
+    "id": "mq-008",
+    "topicId": "messaging",
+    "order": 8,
+    "title": "The billing queue stays empty",
+    "prompt": "The order API logs a successful publish, but the billing queue on RabbitMQ stays at zero and billing never creates an invoice. How do you investigate the missing messages?",
+    "difficulty": "beginner",
+    "type": "scenario",
+    "tags": [
+      "rabbitmq",
+      "bindings",
+      "routing",
+      "diagnostics"
+    ],
+    "spokenAnswer": "A successful publish only means the broker accepted a write to an exchange. It does not mean a billing queue matched the routing key. I start by comparing the routing key in the publisher log with the bindings on that exchange, and I look for a parking queue that caught unroutable messages.\n\nWhile I look, I stop trusting the API's success log as proof of delivery. If we have an outbox, I replay from rows that never reached billing. If we do not, I rebuild the missing events from the orders table once the binding is fixed.",
+    "explanation": "Clarify: I ask which virtual host and which exchange the API uses, the exact routing key it logged, whether billing's queue is billing.orders, when the bindings last changed, and whether an alternate exchange was declared. I also ask whether the symptom is an empty queue or a consumer that is up and idle.\n\nHypotheses: The routing key and the binding key differ by a typo or a version suffix. The publisher is on another virtual host. The binding was removed in a deploy. An alternate exchange parked the messages. Less often, the queue was auto-delete and disappeared when the last consumer restarted, and the new queue was declared after the publish.\n\nDiagnostics: I open the management UI on the exchange and read the bindings. I check the alternate-exchange argument and the depth of any parking queue. I compare one logged routing key, character by character, with the binding. rabbitmqctl list_bindings and list_queues confirm I am on the right virtual host. Application logs tell me whether confirms were enabled and whether a basic.return was received.\n\nFix: Restore the binding or the routing key. If a parking queue holds the bodies, replay them onto the corrected exchange with the same message id. If the broker dropped them, republish from the outbox or from a one-off job over orders that have no invoice. I do not ask billing to 'just retry' an empty queue.\n\nPrevention: Topology lives in code and is checked by a contract test that publishes order.created and waits for the billing queue. An alternate exchange feeds a parking queue with an alert on depth. Publishers log the exchange, routing key, and message id on every confirm timeout or return.",
+    "followUps": [
+      "Why can a confirm still succeed when no queue received the message? — A non-mandatory publish is confirmed after the exchange decides it is unroutable and drops it.",
+      "What does an alternate exchange change? — Unroutable messages are published there instead of being dropped, usually into a parking queue you can alert on.",
+      "How do you replay safely? — Reuse the original message id so the billing inbox treats a second delivery as a duplicate."
+    ]
+  },
+  {
+    "id": "mq-009",
+    "topicId": "messaging",
+    "order": 9,
+    "title": "Prefetch and unacked messages",
+    "prompt": "What does RabbitMQ prefetch change for a .NET consumer, and how do you choose a number for a handler that writes to SQL Server?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "prefetch",
+      "manual-ack",
+      "dotnet"
+    ],
+    "spokenAnswer": "Prefetch is the maximum number of unacked deliveries a consumer may hold. I set it with basic.qos, global false, so the limit is per consumer. It does not by itself run handlers in parallel. It only fills a buffer.\n\nIf the handler is one SQL transaction at a time, I start low, around ten to thirty for a fast insert and closer to one to five when the handler calls a slow partner. Then I watch unacked count, SQL duration, and end-to-end latency. A prefetch of a few thousand hides a slow consumer until the node runs out of memory.",
+    "explanation": "RabbitMQ's reading of the AMQP global flag is per channel, not per connection, and I do not rely on the global flag. I set a per-consumer prefetch and I give each consumer its own channel. Prefetch zero means unlimited, which I do not run in production.\n\nManual ack is what makes the limit real. With auto-ack the broker has nothing outstanding to count. With manual ack, a consumer that crashes requeues everything it held. A huge prefetch turns one pod crash into a thundering herd of redeliveries.\n\nFairness between competing consumers depends on this number. The fast worker with prefetch 5000 can take the whole queue into its client buffer while a second worker sits idle. Lower prefetch lets the broker hand the next message to whichever worker is free.\n\nIn-process parallelism is a separate knob. If I run four handlers at once, I still serialize channel operations, and I keep prefetch at or above the degree of parallelism so the threads have work. I do not set prefetch to four thousand because the thread pool has a thousand threads. The database, not the thread pool, is usually the limit.",
+    "followUps": [
+      "What does prefetch zero mean? — Unlimited outstanding unacked deliveries. I do not use that for a business consumer.",
+      "Does prefetch create parallel handlers? — No. It buffers deliveries. Parallelism is several consumers or an explicit in-process limit.",
+      "What metric tells you prefetch is too high? — A large unacked count, growing client memory, and one worker holding most of the queue while others are idle."
+    ]
+  },
+  {
+    "id": "mq-010",
+    "topicId": "messaging",
+    "order": 10,
+    "title": "What a publisher confirm actually means",
+    "prompt": "What does a RabbitMQ publisher confirm prove, what does a timeout prove, and how should a .NET publisher react to each one?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "publisher-confirms",
+      "dotnet",
+      "reliability"
+    ],
+    "spokenAnswer": "I put the channel in confirm mode and I do not treat BasicPublish as success. An ack means the broker took responsibility: persistent messages on durable queues were accepted by those queues, and a quorum queue has replicated to a majority.\n\nA nack means the broker refused. I retry. A timeout means I do not know, so I retry in a way that might duplicate, and the consumer dedupes. An ack does not mean a consumer processed the message, and it does not even mean a queue matched, unless I also used mandatory or an alternate exchange.",
+    "explanation": "Confirms are per channel and per publish sequence. The broker can ack a range by setting the multiple flag. A .NET relay should track the next sequence it expects and leave outbox rows unmarked until the matching ack arrives.\n\nWaitForConfirms after every publish is correct and slow. A batch of publishes followed by one wait is the usual relay shape. Async confirm callbacks are faster and easier to get wrong if two threads share the channel. One publisher loop owns the channel.\n\nUnroutable messages are still confirmed when mandatory is false. The broker is confirming the drop. I pair confirms with an alternate exchange into a parking queue so a bad routing key becomes a visible message instead of a green metric.\n\nAMQP transactions around publish are the older, slower tool. I do not use them for this. Confirms plus an outbox row in the same database transaction as the business write is the pattern. The remaining crash window, ack received and process dies before the row is marked, shows up as a duplicate, which is the failure I already accepted.",
+    "followUps": [
+      "Does an ack mean the consumer finished? — No. It means the broker accepted the message onto the queues it routed to, or confirmed an unroutable drop.",
+      "Why is a timeout different from a nack? — A nack is a refusal. A timeout is unknown, so a retry can create a second copy if the first publish actually landed.",
+      "What should you avoid on the hot path? — AMQP transactions around each publish, and sharing one confirm channel across request threads."
+    ]
+  },
+  {
+    "id": "mq-011",
+    "topicId": "messaging",
+    "order": 11,
+    "title": "Dead-letter exchanges and message TTL",
+    "prompt": "How do RabbitMQ dead-letter exchanges and message TTL work, and why is a single delay queue with mixed expirations a trap on a classic queue?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "dead-letter",
+      "ttl",
+      "retries"
+    ],
+    "spokenAnswer": "A dead-letter exchange receives messages the queue will not keep: nack or reject with requeue false, expiry, or a length limit. I set x-dead-letter-exchange on the queue when I create it, and I read the x-death header to see why the message moved and how many times.\n\nTTL is either a queue argument or a per-message expiration. On a classic queue only the head of the queue is expired, so a one-hour message in front blocks a ten-second message behind it. Retry delays get their own queues, one TTL each, and those queues dead-letter back to the work exchange.",
+    "explanation": "Dead-lettering is not a retry policy until you build the loop. The work queue dead-letters to a delay queue. The delay queue has a TTL and its own dead-letter exchange pointed back at the work exchange, usually with an explicit dead-letter routing key. The consumer counts x-death, or a retry header you set yourself, and after a budget it nacks toward a poison queue instead of the delay chain.\n\nRepublishing yourself from the handler is a different design. You can do it, and you can also lose the original x-death count if you publish a fresh copy. I prefer the reject path so the broker records the death, and I still cap the loop.\n\nPer-message TTL looks flexible and behaves badly on classic queues because expiry is checked at the head. Separate queues for ten seconds, one minute, and ten minutes avoid that head-of-line block. Quorum queues expire messages differently, but I still keep one delay per queue so the topology is obvious.\n\nQuorum dead-lettering is at-least-once in failure cases, so a message can appear twice on the dead-letter queue. The parking-queue consumer is idempotent. TTL is also the wrong tool for a business schedule such as 'invoice on the first of the month'. It is a backoff mechanism, not a calendar.",
+    "followUps": [
+      "Which failures dead-letter a message? — Reject or nack with requeue false, TTL expiry, and queue length limits, depending on the overflow setting.",
+      "Why not one queue of mixed TTLs? — Classic queues expire the head only, so a long-lived message blocks shorter ones behind it.",
+      "How do you stop a retry loop? — Read the death count and dead-letter to a poison queue once the budget is spent."
+    ]
+  },
+  {
+    "id": "mq-012",
+    "topicId": "messaging",
+    "order": 12,
+    "title": "Consumer groups and rebalance",
+    "prompt": "How does a Kafka consumer group assign partitions, and what should a .NET consumer do when a rebalance revokes them during a deploy?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "kafka",
+      "consumer-groups",
+      "rebalance",
+      "dotnet"
+    ],
+    "spokenAnswer": "A consumer group is a set of readers sharing a group id. Kafka gives each partition to one member. When a pod starts, stops, or misses its heartbeat, the group rebalances.\n\nI use a cooperative sticky assignor so a rolling deploy moves only the partitions that have to move. On revoke I commit what I have finished and I stop side effects for partitions I no longer own. If I keep handling after revoke, the new owner and I both write.",
+    "explanation": "Eager rebalance is stop-the-world: every member drops all partitions, processing pauses, and then everything is reassigned. That shows up as a lag spike and a burst of duplicates on every deploy. Cooperative sticky rebalance revokes only what moved, which is what I want on Kubernetes.\n\nThe group decides you are gone in two different ways. session.timeout.ms and heartbeats cover a dead process. max.poll.interval.ms covers a live process that stopped calling poll because a handler ran too long. The .NET client polls inside Consume. A handler that blocks the loop past the poll interval is kicked, the partition moves, and you get a rebalance loop if every retry is slow.\n\nStatic membership, group.instance.id, lets the same pod identity return within the session timeout without a full rebalance. It helps when a restart is quick. It does not help when the new pod takes minutes to pass probes.\n\nShutdown should leave the group on purpose. A preStop hook that sleeps while the hosted service stops consuming is there so in-flight SQL can finish and offsets can commit before the process is killed. Duplicates still happen. The inbox is what makes the deploy boring.",
+    "followUps": [
+      "Why would extra consumers stay idle? — Partitions are assigned one member each. Consumers beyond the partition count get no assignment.",
+      "What does max.poll.interval.ms protect? — It removes a member that has not polled in time, which happens when a handler blocks the consume loop for too long.",
+      "What is static membership for? — A stable group.instance.id lets a restarted pod reclaim its partitions without a full rebalance if it returns before the session timeout."
+    ]
+  },
+  {
+    "id": "mq-013",
+    "topicId": "messaging",
+    "order": 13,
+    "title": "Offsets and at-least-once delivery",
+    "prompt": "What does a committed Kafka offset mean, and how do auto-commit and manual commit map onto at-most-once and at-least-once for a .NET consumer?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "kafka",
+      "offsets",
+      "at-least-once",
+      "dotnet"
+    ],
+    "spokenAnswer": "The committed offset is the next record the group should read, not the last one I finished. After I process offset 41 I commit 42.\n\nIf I commit before the database transaction, a crash loses the side effect. That is at-most-once, and I do not run billing that way. I turn auto-commit off, I commit after the transaction commits, and I accept that a crash in the gap delivers the record again. That is at-least-once, and the inbox makes the second run a no-op.",
+    "explanation": "EnableAutoCommit true on an interval can commit a record the handler has not finished, or commit a batch the handler only partly applied. The symptom is a missing invoice and a consumer that is 'healthy' because the lag looks fine. I set EnableAutoCommit false for any consumer with a business side effect.\n\nCommitting every record is chatty and keeps the duplicate window to a single message. Committing every second or every hundred records is faster and replays a larger slice after a crash. I start with per-record commit and widen the window only when the coordinator shows it matters.\n\nRewind is a feature of the log. I can seek back and rebuild a read model. I can also charge a card twice if the handler is not idempotent. Replay safety and the commit policy are the same design: the offset tells Kafka where to start, and the inbox tells the database whether the effect already happened.\n\nKafka's idempotent producer and transactions dedupe producer retries and can give exactly-once between Kafka topics. They do not make a SQL insert exactly-once. I still commit the offset after the SQL transaction, or I use a transactional producer only when the sink is Kafka itself.",
+    "followUps": [
+      "Is the committed offset inclusive? — No. It is the next offset to read. Committing a record means committing one past it.",
+      "When would you rewind a group? — To rebuild a read model from retained history, and only when every handler tolerates seeing those records again.",
+      "What does the idempotent producer dedupe? — Producer retries on the same partition. It does not dedupe the consumer's database write."
+    ]
+  },
+  {
+    "id": "mq-014",
+    "topicId": "messaging",
+    "order": 14,
+    "title": "When to pick RabbitMQ or Kafka",
+    "prompt": "A team asks you to choose RabbitMQ or Kafka for a new .NET service boundary. Which requirements push you to each broker, and which requirement would make you refuse the fashionable choice?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "kafka",
+      "architecture",
+      "dotnet"
+    ],
+    "spokenAnswer": "I pick RabbitMQ when the job is a work queue: route by key, fan out to a few services, retry with TTL, and let competing consumers drain a task queue. Once a message is acked it is gone, so RabbitMQ is the wrong place to rebuild last quarter's read model.\n\nI pick Kafka when the log is the product. Several consumer groups read at their own pace, retention gives me replay, and order is per key. I refuse Kafka for a low-volume task queue the team cannot operate, and I refuse RabbitMQ when the requirement is replay into a new consumer next quarter.",
+    "explanation": "RabbitMQ is a smart broker. Exchanges, bindings, per-queue TTL, dead-letter, and competing consumers are native. Ordering holds for a queue only while one consumer is active. Fan-out is an exchange with several queues. The operational failures I expect are flow control, disk alarms, and unacked memory.\n\nKafka is a log. Routing is the choice of topic and key, not an exchange graph. You do not delete one bad message; you commit past it and park a copy on a dead-letter topic. The operational failures I expect are under-replicated partitions, a shrinking ISR, consumer lag, and rebalance storms. Throughput for a retained event stream is why the complexity is worth it.\n\nA .NET estate can run both. RabbitMQ carries tasks and short-lived integration events. Kafka carries the durable business log and anything analytics or a future service must replay. Pretending one broker is always the answer wastes a design review.\n\nThe requirement that changes my mind is replay and independent readers. If a new service must consume the last thirty days without asking the publisher to resend, that is Kafka. If the requirement is 'each invoice job runs once, soon, with a retry backoff', that is RabbitMQ, and standing up Kafka for it is ceremony.",
+    "followUps": [
+      "Can RabbitMQ retain a replayable log? — Streams can, and I would still choose Kafka when replay and many independent groups are the main requirement.",
+      "Can Kafka act as a work queue? — Yes, with one group and careful commits, but you cannot delete a single message and you operate a log to do a queue's job.",
+      "What failure do you practice for each? — Disk alarms and flow control on RabbitMQ. ISR shrinkage, lag, and rebalances on Kafka."
+    ]
+  },
+  {
+    "id": "mq-015",
+    "topicId": "messaging",
+    "order": 15,
+    "title": "A renamed field breaks consumers",
+    "prompt": "Producers shipped an order event that renames customerId to a required nested customer id. Older .NET workers throw and keep requeuing. How do you stop the bleeding and version the contract?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "versioning",
+      "schema-evolution",
+      "poison-messages",
+      "dotnet"
+    ],
+    "spokenAnswer": "I treat a rename of a required field as a new contract, not a tweak. The old workers are poison-looping because they cannot bind the payload, and retrying will not teach them the new shape.\n\nI stop the requeue, park the messages they cannot read, and put the old field back or publish a version the old workers already understand. Then we ship a consumer that accepts both shapes before we stop sending the old one.",
+    "explanation": "Clarify: I ask which services are throwing, whether the new payload is on RabbitMQ or Kafka, whether old and new producers are both live, and whether the queue or partition is blocked behind the first bad message. I want one raw payload and the exception text.\n\nHypotheses: Deserialization fails on a missing customerId. A new required field has no default. The version header changed and an old binding still receives the new routing key. A shared serializer setting rejects unknown fields, so even an additive change fails closed.\n\nDiagnostics: I read the consumer exception and the message body, not the producer's intent. I check queue redelivery rates or, on Kafka, whether the same offset is fetched repeatedly. I compare the deployed consumer version with the producer version in that environment. Management UI or consumer-group lag shows whether this is one poison message or the whole stream.\n\nFix: Nack to a poison queue or publish the Kafka record to a dead-letter topic and commit, so the rest of the backlog can move. Restore a backward-compatible payload: keep customerId until every consumer reads the new field. Replay the parked messages after the tolerant consumer is deployed. I do not hot-fix by skipping the message with no copy.\n\nPrevention: Message type plus an explicit version, either in a header or in the type name. Producers add optional fields and keep old ones until consumers have moved. Contract tests cover the previous version. Unknown JSON fields are ignored. A breaking shape is a new type, published beside the old one, not a silent rewrite.",
+    "followUps": [
+      "Why is adding a required field a break? — Messages already on the broker, and any producer still on the old build, do not have that field, so the new consumer fails them.",
+      "Where should the version live? — In a header or in the message type name, so a consumer can branch without guessing from the JSON shape.",
+      "What do you do with parked messages? — Replay them through the fixed consumer, reusing the original message id so duplicates are ignored."
+    ]
+  },
+  {
+    "id": "mq-016",
+    "topicId": "messaging",
+    "order": 16,
+    "title": "Ack before the invoice commit",
+    "prompt": "This RabbitMQ consumer acks the delivery and then writes the invoice. What bug does that hide, and how should the .NET handler settle the delivery instead?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "rabbitmq",
+      "manual-ack",
+      "dotnet",
+      "duplicates"
+    ],
+    "codeLanguage": "csharp",
+    "code": "var json = Encoding.UTF8.GetString(delivery.Body.ToArray());\nvar order = JsonSerializer.Deserialize<OrderPlaced>(json);\nchannel.BasicAck(delivery.DeliveryTag, multiple: false);\nawait invoices.CreateAsync(order, cancellationToken);\n",
+    "spokenAnswer": "The ack tells RabbitMQ the message is done before SQL has the invoice. A timeout, a deadlock, or a process kill after that ack drops the order. The broker will not send it again.\n\nI commit the invoice first, then ack. A transient SQL failure nacks with requeue. A payload I will never understand nacks without requeue so the dead-letter queue keeps it. I also stop touching the channel from an async continuation without a lock, because this await can resume on another thread.",
+    "explanation": "Bug: BasicAck runs before CreateAsync. Any failure after the ack is invisible to the broker. The customer's order exists, the invoice does not, and lag looks healthy because the queue moved on.\n\nThe fix is to settle the delivery from the outcome of the transaction. After a successful commit, ack. After a transient failure, nack with requeue true, and rely on a retry budget so a permanent SQL outage does not hot-loop. After a permanent payload failure, nack with requeue false onto a dead-letter exchange.\n\nThere is a second bug in the same four lines. RabbitMQ.Client channels are not thread-safe. Awaiting after a callback and then calling BasicAck can resume on a thread-pool thread while another delivery uses the same channel. I hand the body to an async handler and I marshal every channel call back onto one publisher or consumer loop.\n\nAcking and then writing also defeats the inbox. The inbox row has to commit in the same transaction as the invoice. If that transaction rolls back, the message stays unacked and comes back. If it commits, a redelivery hits the unique key and the handler returns without a second insert, then acks.",
+    "followUps": [
+      "What failure loses the message here? — Any crash, timeout, or exception after BasicAck and before the invoice transaction commits.",
+      "When would you nack with requeue false? — When the payload is permanently invalid and a dead-letter exchange is declared to park it.",
+      "Why is the await also a threading bug? — The continuation may run on another thread and call the same channel, which is not safe for concurrent use."
+    ]
+  },
+  {
+    "id": "mq-017",
+    "topicId": "messaging",
+    "order": 17,
+    "title": "Commit the offset after the handler",
+    "prompt": "Walk through a .NET Kafka consumer that turns auto-commit off and commits only after the invoice transaction succeeds. What delivery guarantee does that give you?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "kafka",
+      "offsets",
+      "at-least-once",
+      "dotnet"
+    ],
+    "codeLanguage": "csharp",
+    "code": "var config = new ConsumerConfig\n{\n    BootstrapServers = bootstrapServers,\n    GroupId = \"billing\",\n    EnableAutoCommit = false,\n    AutoOffsetReset = AutoOffsetReset.Earliest\n};\n\nusing var consumer = new ConsumerBuilder<string, string>(config).Build();\nconsumer.Subscribe(\"orders.events\");\n\nvar result = consumer.Consume(cancellationToken);\nawait invoices.CreateAsync(result.Message.Value, cancellationToken);\nconsumer.Commit(result);\n",
+    "spokenAnswer": "Auto-commit is off, so the group position moves only when I say so. I write the invoice, and only then commit the offset I just consumed. If the process dies between those two lines, Kafka delivers the same record again.\n\nThat is at-least-once. CreateAsync has to tolerate a second call for the same order id, or the commit will retry a duplicate into a unique key violation that I treat as success and then commit. Committing before the insert would be at-most-once, and a crash would lose the invoice.",
+    "explanation": "Approach: EnableAutoCommit false, side effect, then Commit of that ConsumeResult. The client commits the next offset, so the group resumes after this record. AutoOffsetReset earliest only applies when the group has no committed offset yet. It is not a rewind on every restart, and I still set it on purpose so a new group does not silently start at the tip and skip history.\n\nThe crash window between CreateAsync and Commit is the duplicate. I do not close it by committing first. I close the business effect with an inbox row in the same transaction as the invoice. A redelivery hits the unique constraint, the handler completes, and then the commit runs.\n\nA long CreateAsync that blocks the next Consume can exceed max.poll.interval.ms. The group drops this member and assigns the partition elsewhere while I am still writing. I keep the handler shorter than that interval, I commit on the revoke callback for work that has finished, and I cancel in-flight work that has not committed SQL when the partition is lost.\n\nOutput: one successful invoice and one committed offset per new order id. A retry of the same record produces no second invoice. A commit failure after the insert leaves the offset behind and the next run takes the inbox path.",
+    "followUps": [
+      "What does EnableAutoCommit true risk? — It can commit a record whose handler has not finished, so a crash loses the side effect and the lag looks fine.",
+      "When does earliest reset apply? — When the group has no committed offset. An existing group resumes from its commit.",
+      "How do you survive the gap before Commit? — An inbox unique key around the invoice write, so the redelivery is a no-op and then commits."
+    ]
+  },
+  {
+    "id": "mq-018",
+    "topicId": "messaging",
+    "order": 18,
+    "title": "A high prefetch stalls the node",
+    "prompt": "During a sale, RabbitMQ memory climbs, publishers block, and checkout latency explodes. Consumers were left at a prefetch of several thousand. How do you confirm that and cool the node down?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "rabbitmq",
+      "prefetch",
+      "flow-control",
+      "operations"
+    ],
+    "spokenAnswer": "I look at unacked messages and at whether connections are in flow or the node has a memory alarm. A prefetch of several thousand lets each worker pull a huge buffer it has not acked, so the broker and the client both hold those messages.\n\nI lower prefetch, let the fat consumers restart so unacked messages return to the queue, and add workers only after each one is taking a small batch. I do not raise the memory watermark to hide a prefetch bug.",
+    "explanation": "Clarify: I ask when latency moved, whether publishers are blocked or the API is slow for another reason, which queue grew, and what prefetch the workers actually loaded. I want the difference between a memory alarm, a disk alarm, and ordinary flow control.\n\nHypotheses: Prefetch is high enough that one slow SQL dependency leaves tens of thousands of messages unacked. A consumer is down and a single live worker is hoarding. A poison requeue loop is amplifying deliveries. The watermark is simply too low for a legitimate spike. I list those in that order because the first one matches this symptom.\n\nDiagnostics: Management UI shows messages_unacknowledged against messages_ready, consumer count, and connection state. rabbitmq-diagnostics alarms tells me if memory or disk has already tripped. The worker process working set tells me the buffer is in the client. SQL wait stats tell me whether the handler is slow, which is why the buffer never drains.\n\nFix: Roll the prefetch down to a small number and recycle the workers so their unacked buffer returns to the queue. That recycle is a short redelivery storm; the handlers have to be idempotent. Scale consumers only after a single worker keeps up at the new prefetch. If a memory alarm is already on, draining unacked messages is what clears it. I do not purge a business queue to make the graph look calm.\n\nPrevention: Prefetch is configuration, reviewed like a connection string. Alert on unacked count, on connections in flow, and on memory alarms. Load tests use the production prefetch. A slow SQL call has a timeout so one handler cannot pin a huge buffer for minutes.",
+    "followUps": [
+      "Why does restarting a consumer help? — Unacked deliveries return to the queue when the channel closes, so the node can hand them out in smaller batches.",
+      "How is flow control different from a memory alarm? — Flow control slows one connection that outruns its queues. A memory alarm blocks publishers once the node crosses its watermark.",
+      "What prefetch would you ship first? — A small per-consumer value near the handler's real concurrency, then measure unacked messages and latency before raising it."
+    ]
+  },
+  {
+    "id": "mq-019",
+    "topicId": "messaging",
+    "order": 19,
+    "title": "Customers get two shipment emails",
+    "prompt": "Some customers receive two shipment emails for one order after a worker restart. The RabbitMQ queue looks healthy. How do you explain the duplicate and stop the next one?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "duplicates",
+      "rabbitmq",
+      "idempotency",
+      "inbox"
+    ],
+    "spokenAnswer": "A healthy queue can still deliver twice. The worker sent the email and then died before the ack, or the outbox relay published twice because it crashed after the confirm and before it marked the row.\n\nI find the duplicate by message id and order id in the logs. The fix is an inbox, or an idempotency key at the email provider, recorded before the send in a way that survives the restart. I do not 'fix' this by turning on auto-ack, because that trades duplicates for lost mail.",
+    "explanation": "Clarify: I ask whether both emails left our worker or the provider retried, whether the worker restarted, whether publisher confirms timed out, and whether both sends share a message id. I want the order id and the timestamps.\n\nHypotheses: The consumer sent mail and crashed before basic.ack, and the redelivery sent it again. The outbox relay published, received the confirm, and died before published_utc was saved. A request-thread publisher retried a timeout. Two competing consumers overlapped because someone acked late and also republished. Less likely, the template system itself duplicated a single API call.\n\nDiagnostics: Worker logs around the restart show two handler starts for one message id with one ack. Outbox rows show a published timestamp close to the blip and a confirm timeout nearby. Provider logs show two acceptances for one order id. Queue unacked returning to ready at the restart lines up with the second send.\n\nFix: Introduce a unique inbox row, or a unique 'email requested' row, committed before the SMTP call, keyed by order id plus the event type. The second delivery sees the row and does not send. If the provider supports an idempotency key, pass the message id through. Replay nothing; the damage is the extra email, and the data fix is 'do not send again', not a third send.\n\nPrevention: Ack only after the send is recorded. Keep the outbox mark after the confirm, and accept that the remaining window duplicates. Alert on redelivery rate. Make the email handler's idempotency key part of the review, because the side effect is outside SQL and the inbox has to cover it explicitly.",
+    "followUps": [
+      "Why is auto-ack the wrong fix? — The broker would drop the message on a crash, so some customers would get no email instead of two.",
+      "What key do you dedupe on? — The order id plus the event type, or the publisher's message id when retries reuse that same id.",
+      "Where do you record the send? — In SQL before the SMTP call, with a unique constraint, and store the provider idempotency key on that row."
+    ]
+  },
+  {
+    "id": "mq-020",
+    "topicId": "messaging",
+    "order": 20,
+    "title": "A poison message retries forever",
+    "prompt": "One bad order message is redelivered thousands of times on RabbitMQ, CPU is high, and the queue depth barely moves. How do you stop the loop and keep the rest of the backlog flowing?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "rabbitmq",
+      "poison-messages",
+      "dead-letter",
+      "retries"
+    ],
+    "spokenAnswer": "The handler is nacking with requeue true, or throwing in a way that returns the message, so the same payload is delivered again immediately. With one consumer and a low prefetch it can pin the worker. With many consumers it burns the pool.\n\nI stop that consumer, move the bad message to a parking queue, and let the backlog drain. Then I put a delivery limit on the quorum queue and a dead-letter path so the next poison message parks itself after a budget.",
+    "explanation": "Clarify: I ask whether requeue is true, whether this is a quorum queue with a delivery limit, how many consumers are attached, and whether the exception is a poison payload or a downed dependency. A downed database should retry. A JsonException should not.\n\nHypotheses: Application exceptions nack with requeue true. There is no dead-letter exchange. A retry delay queue is missing, so the retry is immediate and looks like a hot loop. A single consumer with prefetch one is stuck on the head message. Competing consumers are all spending their time on the same bouncing message.\n\nDiagnostics: Management UI shows a high redelivery rate and a ready count that does not fall. The worker log repeats one message id and one stack trace. rabbitmqctl list_queues shows messages_unacknowledged staying small while deliver and redeliver rates climb. I read x-death if the message has already been dead-lettered and has come back.\n\nFix: Cancel the consumer so it stops the hot loop. Get the message and publish it to a poison queue, then ack the original, or nack once with requeue false if a dead-letter exchange is already pointed at that parking queue. Fix the handler or the payload, then replay from the poison queue with the same message id. I do not purge the work queue to remove one bad message.\n\nPrevention: Quorum queues get x-delivery-limit so the broker dead-letters after a finite number of attempts. Application errors that are permanent nack with requeue false. Transient errors go through delay queues with a counted budget. Alerts fire on redelivery rate, not only on queue depth.",
+    "followUps": [
+      "How is this different from a Kafka poison record? — Kafka holds the partition offset until you commit. RabbitMQ puts the message back and can keep the rest of the queue moving if you get the bad one out of the way.",
+      "What does x-delivery-limit do? — On a quorum queue it caps attempts and then dead-letters or drops the message according to the queue's policy.",
+      "When should requeue stay true? — For a short, transient dependency failure that is also covered by a retry budget so it cannot spin all day."
+    ]
+  },
+  {
+    "id": "mq-021",
+    "topicId": "messaging",
+    "order": 21,
+    "title": "Mandatory publishes and alternate exchanges",
+    "prompt": "How do the RabbitMQ mandatory flag and an alternate exchange behave when a routing key matches no queue, and which one would you rely on in production?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "mandatory",
+      "alternate-exchange",
+      "publisher-confirms"
+    ],
+    "spokenAnswer": "Mandatory asks the broker to return an unroutable message to the publisher. The client handles basic.return. If I miss that handler, I have only moved the drop into the client.\n\nI rely on an alternate exchange in production. The exchange argument points unroutable messages at a fanout whose queue is a parking lot with an alert. Confirms still succeed when a message is dropped or parked, so the parking queue depth is the signal I page on, not the confirm rate alone.",
+    "explanation": "The broker routes, and if the destination list is empty it applies the alternate exchange next. If that alternate exchange routes the message, the publish is no longer unroutable. Mandatory will not return it, because it went to the parking queue. That is what I want: an operator-visible copy, and a consumer that can replay after the binding is fixed.\n\nIf there is no alternate exchange, or the alternate exchange also fails to route, mandatory true sends basic.return to the client and then confirms the publish. The confirm means 'I finished with it', not 'a business queue has it'. A client that logs the return and still marks the outbox row published has recorded a lie. The relay should mark the row as parked or failed when it sees a return.\n\nMandatory without a return listener looks like a slow leak. The connection can be blocked by unhandled returns. I still enable mandatory when I want the publisher to fail the attempt, and I pair it with the alternate exchange so the body is not only in a log line.\n\nThe alternate exchange is an argument on the exchange, set at declare time. Changing it is a topology change. I name it clearly, bind one durable parking queue, and give that queue its own retention and alarm. I do not bind the parking queue back to the work exchange or I have built a loop.",
+    "followUps": [
+      "Does a confirm prove the message was routed? — No. Unroutable publishes are confirmed as well. Mandatory or a parking queue is how you detect the drop.",
+      "What happens if both are set and the alternate routes? — The message is parked and not returned. Mandatory returns only if the message is still unroutable after the alternate exchange.",
+      "What do you alert on? — Depth and age of the parking queue, plus basic.return counts in the publisher logs."
+    ]
+  },
+  {
+    "id": "mq-022",
+    "topicId": "messaging",
+    "order": 22,
+    "title": "Quorum queues versus classic queues",
+    "prompt": "When would you declare a RabbitMQ quorum queue instead of a classic queue, and which classic-queue habits break on quorum queues?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "quorum-queues",
+      "reliability",
+      "topology"
+    ],
+    "spokenAnswer": "For a business queue I declare a quorum queue. It is replicated with Raft, and a publisher confirm means a majority of replicas have the message. Classic mirrored queues are the old design, and I do not start a new system on them.\n\nI keep classic queues for transient, loss-tolerant work where a node death may drop the buffer and that is acceptable. Quorum queues want a cluster of three or five, they cost more disk, and poison handling is a delivery limit rather than an infinite requeue.",
+    "explanation": "A classic queue lives on one node. Durable and persistent protect it from a process restart, not from losing that node's disk. Mirroring it with ha-mode was the old availability story and it is deprecated. Quorum queues replace that story. A confirm waits until a quorum has the entry, so one node can die without losing acknowledged messages.\n\nThe habits that break are specific. Transient messages on a quorum queue fight the point of the queue. Priority queues stay a classic feature. Some policies you used on classic mirrors do not apply. Dead-lettering can deliver to the dead-letter queue more than once, so that consumer has to be idempotent. x-delivery-limit is the poison-message control I actually want, and it belongs on the declare arguments with x-queue-type set to quorum.\n\nOperationally, quorum queues have a WAL and they care about disk. A cluster with two nodes does not have a majority after one loss, so I do not pretend a pair is highly available. Three nodes tolerate one failure. I size disk for the WAL, not only for the ready messages I see in the UI.\n\nI still use a classic queue when the data is a cache of work I can rebuild, the volume is high, and the team accepts loss on node death. I say that out loud so 'always quorum' does not become cargo cult. Invoice and order events do not get that exception.",
+    "followUps": [
+      "What does a confirm mean on a quorum queue? — A majority of replicas have the message, not only the node that took the publish.",
+      "Why is a two-node cluster a trap? — Losing one node leaves no majority, so the queue cannot make progress until the cluster can form a quorum again.",
+      "Which poison-message feature do you set? — x-delivery-limit, plus a dead-letter exchange so the message is parked instead of dropped after the limit."
+    ]
+  },
+  {
+    "id": "mq-023",
+    "topicId": "messaging",
+    "order": 23,
+    "title": "Idempotency and the dedupe window",
+    "prompt": "How do you build an idempotent .NET consumer, and how long does the dedupe window need to stay open for RabbitMQ retries and for Kafka retention?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "idempotency",
+      "dedupe-window",
+      "inbox",
+      "kafka",
+      "rabbitmq"
+    ],
+    "spokenAnswer": "I pick a key the publisher reuses on retry. The outbox row id is a good one. A fresh GUID on every republish makes dedupe impossible. The consumer inserts that key into an inbox table in the same transaction as the business write. A unique violation means we already did the work, so I ack or commit and move on.\n\nThe window is how long I keep the key. It has to cover the retry budget, dead-letter replay, clock skew, and, on Kafka, the retention I might rewind. A one-day inbox in front of a seven-day topic is how a replay double-charges.",
+    "explanation": "In-memory caches and 'last thousand ids' die on restart and do not work across competing consumers. The key has to be in a store every instance shares, with a unique constraint. The check-then-insert race is why the constraint exists: two deliveries can both see 'not present' and both proceed.\n\nThe window is a retention decision, not a magic number. Add the outbox retry horizon, the longest delay queue, the time a poison message might sit before a human replays it, and a margin. If operators can reset a Kafka group to the beginning of a topic retained for seven days, the inbox has to keep keys for those seven days. If you will never rewind past 48 hours, document that and size the window to it.\n\nSide effects outside SQL need their own key. The inbox protects the database. The email provider or the payment API needs the same id passed through, or a row that records 'send started' before the call. A unique key committed after the email does not stop two sends.\n\nCleanup deletes keys older than the window, in partitions if the table is large. A nightly job that keeps one day because the table got big is an incident waiting for the next replay. I would rather store the business key for the life of the aggregate when the cardinality is 'orders', and only window high-volume telemetry.",
+    "followUps": [
+      "Why is a new GUID on each publish a bug? — The consumer sees a new key and applies the same business event again.",
+      "Does the Kafka idempotent producer replace the inbox? — No. It dedupes producer retries on the log. The SQL side effect still needs its own key.",
+      "Who shares one inbox? — One consumer service. Billing and warehouse each dedupe their own handling of the same event."
+    ]
+  },
+  {
+    "id": "mq-024",
+    "topicId": "messaging",
+    "order": 24,
+    "title": "The transactional outbox",
+    "prompt": "What problem does the transactional outbox solve for a .NET service that writes to SQL Server and then publishes to RabbitMQ or Kafka?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "outbox",
+      "sql-server",
+      "dotnet",
+      "publisher-confirms"
+    ],
+    "spokenAnswer": "If I commit the order and then publish, a crash in between loses the event. If I publish and then commit, a rollback leaves a ghost event for an order that does not exist. That is the dual write.\n\nThe outbox puts the event row in the same SQL transaction as the order. A separate relay reads unpublished rows, publishes, waits for the broker ack, and then marks the row. A crash before the mark sends the event again. The consumer's inbox makes that safe. I do not publish on the request thread and hope.",
+    "explanation": "The request path becomes one database transaction: insert the order, insert the outbox row with type, payload, destination, and a stable id, commit. The user response can wait for that commit. It should not wait for every downstream consumer. It also should not return success if this transaction rolled back.\n\nThe relay is a hosted service, not a Task started and forgotten inside the controller. It leases a batch so two instances do not publish the same rows, publishes, and marks published_utc only after RabbitMQ confirms or Kafka acks. A timeout leaves the row unpublished. The next poll may duplicate a publish the broker actually accepted. That is the remaining window, and it is a duplicate, not a loss.\n\nOne bad payload must not block the relay. I store attempts and the last error, skip a row after a budget, and alert. Ordering by id without that skip means message 10 poison-blocks message 11 forever. Sequence for a single aggregate still belongs in the payload if the consumer needs it.\n\nThe pattern is the same for RabbitMQ and Kafka. Confirms and acks=all change what 'the broker has it' means. They do not change the transaction boundary. Marking the row published before the ack recreates the original loss window inside the relay.",
+    "followUps": [
+      "Why not publish inside the SQL transaction? — The broker does not enlist in the SQL transaction. A rollback after a successful publish creates a ghost event.",
+      "What is the remaining failure window? — The broker accepted the message and the relay died before it marked the row, so the next poll publishes a duplicate.",
+      "How do you keep a bad row from blocking the relay? — Count attempts, quarantine the row after a budget, and alert. Do not stop the whole batch on one failure."
+    ]
+  },
+  {
+    "id": "mq-025",
+    "topicId": "messaging",
+    "order": 25,
+    "title": "The inbox beside the business write",
+    "prompt": "How does an inbox differ from remembering message ids in memory, and how should a .NET consumer write the inbox row relative to the business transaction?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "inbox",
+      "idempotency",
+      "dotnet",
+      "duplicates"
+    ],
+    "spokenAnswer": "An inbox is a table of message ids this consumer has already applied, with a unique constraint, written in the same transaction as the invoice or the status change. A duplicate delivery hits the constraint, the transaction rolls back or completes as a no-op, and I ack the broker.\n\nA static dictionary on the worker dies on restart, and it is invisible to the other competing consumers. Two pods can both pass an in-memory check. The database is the only place they both see.",
+    "explanation": "The insert and the business write commit together. If the transaction rolls back, the key is not stored and the message stays unacked, so a retry can try again. If the transaction commits and the process dies before the ack, the retry finds the key and does not apply the business write twice.\n\nDoing the work and then inserting the inbox row leaves a window where the work is done and the key is not. A crash there is a duplicate on retry. Checking with a SELECT and then inserting without a unique constraint is a race: two deliveries, or two threads, both see absence.\n\nThe inbox is per consumer. Billing and the warehouse both handle OrderPlaced and each keeps its own keys. A global 'message processed' flag would suppress a second service that still needs the event.\n\nEffects outside the transaction, such as sending mail, need a recorded intent before the call. The inbox pattern still applies: commit 'this message id owns this send' first, then call the provider with that id as the idempotency key. A unique violation means the send was already claimed.",
+    "followUps": [
+      "Why is the unique constraint required? — Two deliveries can both pass a prior read and both insert unless the database rejects the second key.",
+      "Can two services share one inbox table? — Only if the key includes the consumer name. A shared 'already processed' flag would drop a second legitimate consumer.",
+      "What if the business write is not SQL? — Record the claim in SQL first, pass that key to the external system, and treat a repeated key as already done."
+    ]
+  },
+  {
+    "id": "mq-026",
+    "topicId": "messaging",
+    "order": 26,
+    "title": "acks=all, the ISR, and min ISR",
+    "prompt": "Explain a Kafka producer configuration of acks=all with min.insync.replicas set to 2 and a replication factor of 3. What failure does that combination refuse to hide?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "kafka",
+      "acks-all",
+      "isr",
+      "replication"
+    ],
+    "codeLanguage": "yaml",
+    "code": "# topic settings\nreplication.factor: 3\nmin.insync.replicas: 2\nunclean.leader.election.enable: false\n\n# producer settings\nacks: all\nenable.idempotence: true\nretries: 10\n",
+    "spokenAnswer": "acks=all means the leader waits for every replica currently in the ISR before it acknowledges the produce. min.insync.replicas of 2 means that if the ISR shrinks to the leader alone, the produce fails instead of acknowledging a write that only one broker has.\n\nWith replication factor 3 I can lose one broker and still accept writes. I turn unclean leader election off so a lagging replica cannot become leader and silently drop the tail of the log. The producer retries those failures, and the outbox keeps the row until an ack arrives.",
+    "explanation": "Approach: set the safety on both sides. acks is a producer setting. min.insync.replicas and replication factor are topic or broker settings. Either one alone is weaker. acks=all with min.insync.replicas of 1 still succeeds when only the leader is in sync. min.insync.replicas of 2 with acks=1 still returns as soon as the leader writes, so the extra replicas are not on the critical path of the ack.\n\nThe ISR is the set of replicas caught up within replica.lag.time.max.ms. A slow replica drops out of the ISR and the leader stops waiting for it. That is why a produce can succeed with one replica offline. It should not succeed with only one replica in sync if the business message cannot be lost. The failed produce surfaces as NotEnoughReplicas to the client.\n\nenable.idempotence true requires acks=all and dedupes producer retries so a retried batch does not appear twice on the partition. It still does not dedupe the SQL effect downstream. unclean.leader.election.enable false refuses to promote a replica that is not in the ISR, which can make the partition unavailable rather than available and missing data. I take the unavailability.\n\nOutput: a produce either has the record on at least two in-sync replicas, or it throws and the outbox relay leaves the row unpublished. A single broker loss keeps the topic writable. A second loss stops acks until the ISR recovers.",
+    "followUps": [
+      "Why is acks=all not enough by itself? — The leader only waits for the current ISR. If the ISR is just the leader, all means one replica.",
+      "What error does the producer see when the ISR is too small? — A not-enough-replicas failure. The relay must leave the outbox row unpublished and retry.",
+      "What does unclean leader election trade away? — It can restore availability by promoting a stale replica, which drops acknowledged records that replica never had."
+    ]
+  },
+  {
+    "id": "mq-027",
+    "topicId": "messaging",
+    "order": 27,
+    "title": "Outbox table and confirm-then-mark relay",
+    "prompt": "Show a SQL Server outbox table and a .NET relay loop that publishes to RabbitMQ and marks the row only after a publisher confirm. Where can this loop still deliver twice?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "outbox",
+      "dotnet",
+      "rabbitmq",
+      "publisher-confirms"
+    ],
+    "codeLanguage": "csharp",
+    "code": "// outbox(\n//   id uniqueidentifier primary key,\n//   destination nvarchar(200) not null,\n//   routing_key nvarchar(200) not null,\n//   payload nvarchar(max) not null,\n//   attempts int not null,\n//   last_error nvarchar(2000) null,\n//   created_utc datetime2 not null,\n//   published_utc datetime2 null)\n\nvar batch = await db.Outbox\n    .Where(row => row.PublishedUtc == null && row.Attempts < 8)\n    .OrderBy(row => row.CreatedUtc)\n    .Take(50)\n    .ToListAsync(cancellationToken);\n\nforeach (var row in batch)\n{\n    try\n    {\n        var props = channel.CreateBasicProperties();\n        props.Persistent = true;\n        props.MessageId = row.Id.ToString();\n        channel.BasicPublish(row.Destination, row.RoutingKey, props, Encoding.UTF8.GetBytes(row.Payload));\n        channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));\n        row.PublishedUtc = DateTime.UtcNow;\n        await db.SaveChangesAsync(cancellationToken);\n    }\n    catch (Exception ex)\n    {\n        row.Attempts += 1;\n        row.LastError = ex.Message;\n        await db.SaveChangesAsync(cancellationToken);\n    }\n}\n",
+    "spokenAnswer": "The order transaction inserts this row. The relay is a different loop. It publishes with a persistent message id equal to the outbox id, waits for the confirm, and only then sets published_utc.\n\nIt can still deliver twice if the confirm arrives and the process dies before SaveChanges, or if WaitForConfirms times out after the broker already accepted the message. The next pass publishes the same id again. Billing dedupes on that id. Two relays without a lease can also take the same rows.",
+    "explanation": "Approach: one SQL transaction in the request path writes the business row and the outbox row. This relay never runs inside that transaction. It treats a confirm as the signal to mark the row, and it treats a timeout or a nack as 'try again', incrementing attempts so a poison payload is skipped after a budget instead of blocking newer rows.\n\nThe duplicate window is the gap after the broker has the message and before published_utc is committed. WaitForConfirmsOrDie throwing on timeout does not prove the broker missed the publish. The catch path increments attempts and the next poll sends the same message id again. That is safe only because MessageId is stable and the consumer has an inbox.\n\nThis sample is a single relay. Two instances can read the same unpublished rows. On SQL Server I take a lease with an UPDATE that sets locked_by and locked_until and returns the locked rows, and I do not use PostgreSQL SKIP LOCKED syntax and pretend it is SQL Server. A filtered index on unpublished rows keeps the poll cheap. I also store last_error for the alert when attempts hits the budget.\n\nMarking published_utc before BasicPublish would recreate message loss. Waiting for confirms on the request thread would couple checkout latency to the broker. The hosted relay is the compromise: the user waits for SQL, the broker waits for the relay, and the consumer tolerates a second copy.",
+    "followUps": [
+      "Why is the message id the outbox id? — Retries of the same row reuse it, so the consumer's unique key collapses the duplicate.",
+      "How do two relays avoid the same row? — A SQL Server lease updated with OUTPUT, so only one worker owns the row until the lease expires.",
+      "What stops one bad payload from wedging the relay? — The attempts filter skips it after a budget and an alert fires on the quarantined row."
+    ]
+  },
+  {
+    "id": "mq-028",
+    "topicId": "messaging",
+    "order": 28,
+    "title": "Delay queues for a retry backoff",
+    "prompt": "Design a RabbitMQ retry topology with separate delay queues for a .NET consumer. Why is one shared delay queue with per-message TTL a problem, and where do poison messages go?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "rabbitmq",
+      "retries",
+      "ttl",
+      "dead-letter"
+    ],
+    "codeLanguage": "json",
+    "code": "{\n  \"workQueue\": \"billing.orders\",\n  \"workDeadLetterExchange\": \"billing.retry\",\n  \"delays\": [\n    { \"queue\": \"billing.orders.wait.10s\", \"ttlMs\": 10000 },\n    { \"queue\": \"billing.orders.wait.60s\", \"ttlMs\": 60000 }\n  ],\n  \"delayDeadLetterExchange\": \"orders\",\n  \"delayDeadLetterRoutingKey\": \"order.created\",\n  \"poisonQueue\": \"billing.orders.poison\"\n}\n",
+    "spokenAnswer": "The work queue dead-letters into a retry exchange when the handler nacks without requeue. Each delay queue has one TTL, and when that TTL fires the message dead-letters back to the orders exchange with the original routing key.\n\nI do not put ten-second and ten-minute retries in one classic queue. Expiry is checked at the head, so a long retry blocks a short one. After the death count passes the budget I route to the poison queue and alert. A human replays from there. The handler does not loop forever.",
+    "explanation": "Approach: permanent application faults and exhausted retries nack with requeue false. The work queue's dead-letter exchange is billing.retry, and the handler, or the binding, selects the delay queue for this attempt. Each wait queue is declared with x-message-ttl and with x-dead-letter-exchange pointed at the original exchange plus x-dead-letter-routing-key so the message returns to billing.orders. Using one TTL per queue avoids the classic-queue head-of-line expiry problem.\n\nx-death accumulates the count, the queue, and the reason. The consumer reads that count at the start of the handler. Under the budget, it can nack toward the next delay. Over the budget, it publishes or dead-letters to billing.orders.poison and acks the work copy so the backlog moves. If I republish a brand-new message instead of dead-lettering, I have to copy the retry count myself or the budget resets.\n\nThe poison queue has no consumer in the hot path. It has an age alert and a replay tool that publishes back with the same message id after the bug is fixed. Quorum queues may deliver a dead-lettered copy more than once, so the poison consumer and the work consumer both use the inbox.\n\nThis is a backoff mechanism. It is not a business scheduler. A ten-second TTL is approximate, and a message that must run at 09:00 local on a chosen day belongs in a scheduler that can cancel and update, not in a TTL queue.",
+    "followUps": [
+      "Why separate queues per delay? — Classic queues evaluate TTL at the head, so a longer expiration blocks a shorter one sitting behind it.",
+      "How does the attempt count survive? — The x-death header is appended when the broker dead-letters. A fresh republish needs an explicit retry header instead.",
+      "Who reads the poison queue? — An operator or a replay tool, after the handler bug is fixed. It should not be a hot-path consumer that nacks back into the same loop."
+    ]
+  },
+  {
+    "id": "mq-029",
+    "topicId": "messaging",
+    "order": 29,
+    "title": "Confirms time out after a broker blip",
+    "prompt": "The order API returned 200, then a network blip hit RabbitMQ, and billing has a gap for those order ids. How do you reconstruct what publisher confirms did and how do you fill the gap?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "rabbitmq",
+      "publisher-confirms",
+      "outbox",
+      "recovery"
+    ],
+    "spokenAnswer": "A 200 means our database committed. It does not mean billing can see the event. I look at whether the publisher waited for confirms, whether an outbox row exists, and whether that row was marked published before the ack.\n\nUnpublished rows get relayed once the broker is healthy. Rows we marked published, while billing has no invoice, get replayed with the original message id. If there was no outbox, I rebuild the events from the orders table and I treat that rebuild as the incident, not as the steady-state design.",
+    "explanation": "Clarify: I ask whether the API waits for confirms, whether there is an outbox, which order ids are missing, whether the queue is quorum or classic, and whether the broker restarted or only the network blipped. I also ask if a parking queue holds anything from that window.\n\nHypotheses: The API published after commit and treated a confirm timeout as success. The relay marked published_utc before WaitForConfirms returned. Confirms succeeded on a classic queue whose disk was then lost. The messages were unroutable and confirmed anyway. Billing acked and then failed, which is a consumer bug rather than a confirm bug.\n\nDiagnostics: Publisher logs around the blip for confirm timeouts, nacks, and basic.return. Outbox rows for those order ids and their published_utc and attempts. Management UI and broker logs for a restart, a disk alarm, or a dropped connection. Billing's inbox and invoice tables for the same ids. rabbitmqctl list_queues to see whether the messages are still ready or unacked.\n\nFix: If rows are unpublished, run the relay after the broker accepts publishes again. If rows are marked published and billing never stored them, republish those payloads with the same message id onto the exchange once bindings are verified. If there is no outbox, write a one-off job from orders left-joined to invoices. I do not flip a 'republish everything since yesterday' switch without that join.\n\nPrevention: Insert the outbox row in the order transaction, mark it only after a confirm, and use a quorum queue for this event. Pair confirms with an alternate exchange so unroutable messages are visible. Alert on confirm timeout rate and on outbox age. The API returns 200 after the SQL commit, and the relay, not the shopper, waits on the broker.",
+    "followUps": [
+      "Why is a confirm timeout not proof of loss? — The broker may have accepted the publish and the response never reached us. A retry can duplicate, so the message id has to stay stable.",
+      "When can an acked message still be missing? — A classic queue confirmed on one node and that node lost its data, or the message was confirmed as unroutable and dropped.",
+      "What do you replay from if the outbox was never built? — The orders table, publishing only ids that billing does not already have, with a fresh outbox row so the relay owns the retry."
+    ]
+  },
+  {
+    "id": "mq-030",
+    "topicId": "messaging",
+    "order": 30,
+    "title": "One poison record blocks a partition",
+    "prompt": "Kafka consumer lag is flat on every partition except one, which keeps rereading the same offset. A .NET handler throws on that payload. How do you unblock the partition without losing the record?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "kafka",
+      "poison-messages",
+      "consumer-lag",
+      "offsets"
+    ],
+    "spokenAnswer": "The group will not move past an offset I never commit. If the handler throws and the loop retries that Consume forever, every later record on that partition waits. Other partitions stay healthy, which is how I know it is one poison record and not a dead cluster.\n\nI write the record, the exception, and the offset to a dead-letter topic, then commit. The rest of the partition drains. Someone fixes the payload or the code and replays from the dead-letter topic with the same key and idempotency id.",
+    "explanation": "Clarify: I ask which topic and partition, whether the same offset repeats in the logs, whether the exception is deserialization or a downstream timeout, and whether one consumer owns several partitions and is stuck single-threaded. A timeout might deserve a retry. A schema error will not heal itself.\n\nHypotheses: A single payload throws before commit. The consumer catches nothing and crashes, so the group rebalances and the next owner hits the same offset. A deserializer fails the poll loop and blocks every partition that consumer owns, which is worse than one partition. A retry library retries inside the handler with no attempt cap.\n\nDiagnostics: Per-partition lag from kafka-consumer-groups or the client's statistics callback. Logs show one offset, one key, and one exception at a high rate. The other partitions assigned to different members keep committing. If all partitions on one member are frozen, the loop is blocked before it can poll them, not only the bad partition.\n\nFix: Catch the permanent failure, publish the original bytes and headers to a dead-letter topic with the source partition and offset, then commit the poison offset so the group moves. Cap transient retries before that path. Pause only if you need a moment to deploy the catch; do not pause and go home. After the fix, replay the dead-letter topic through the same handler and the same idempotency key.\n\nPrevention: The consume loop isolates handler failures from poll. Deserialization errors are permanent. Downstream timeouts are budgeted. A metric on dead-letter publishes pages a human. Kafka has no quorum delivery-limit that will save you; the consumer owns this, unlike a RabbitMQ quorum queue with x-delivery-limit.",
+    "followUps": [
+      "Why do the other partitions look fine? — They have different owners, or the same owner has not reached them yet. A single-threaded crash eventually stalls every partition that member holds.",
+      "Why must you commit after the dead-letter publish? — The group only moves past the poison offset once it is committed. Publishing the copy and then crashing will retry both, which is acceptable if the dead-letter publish is idempotent.",
+      "How do you replay the parked record? — Publish it back to the handler's input, or consume the dead-letter topic with the fixed code, and keep the original idempotency key."
+    ]
+  },
+  {
+    "id": "mq-031",
+    "topicId": "messaging",
+    "order": 31,
+    "title": "Consumer lag keeps climbing",
+    "prompt": "A Kafka consumer group for billing is falling further behind the log end offset during the day. How do you tell a slow handler from too few partitions, a poison offset, or a rebalance loop?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "kafka",
+      "consumer-lag",
+      "partitions",
+      "operations"
+    ],
+    "spokenAnswer": "Lag is the log end offset minus the committed offset, per partition. A climb means we produce faster than we commit, and I do not scale anything until I know which of those sides moved.\n\nI look at per-partition lag, handler duration, produce rate, and whether the same offset is stuck. More consumers help only up to the partition count. A poison offset needs a dead-letter commit. A rebalance loop needs a calmer deploy and a shorter handler, not a bigger fleet that rebalances harder.",
+    "explanation": "Clarify: I ask when the slope changed, whether produce rate changed, whether a deploy or a rebalance is in the logs, and whether lag is one partition or all of them. I ask what the business thinks 'behind' means in minutes, not only in records.\n\nHypotheses: The handler got slower because SQL is blocked. We have fewer partitions than the throughput needs and every consumer is already busy. One poison offset pins a partition. The group is crash-looping on max.poll.interval.ms so it spends the time rebalancing. A downstream dependency timeout is sleeping inside the handler.\n\nDiagnostics: kafka-consumer-groups describe shows lag and the member that owns each partition. The .NET statistics callback or broker JMX shows produce rate against consume rate. Handler histograms and SQL Query Store show whether the database is the wait. Logs show repeated offsets or repeated rebalances. A partition with a stable owner and a moving committed offset is slow. A partition whose committed offset does not move is stuck.\n\nFix: Match the cause. Tune or index the SQL if duration jumped. Add consumers only while idle members are absent and partitions remain. Add partitions only with a key-mapping plan. Dead-letter a poison offset and commit. Raise max.poll.interval.ms only if the handler's worst case is legitimate, otherwise stop blocking the poll loop. I do not reset to latest to 'clear lag' on a billing topic.\n\nPrevention: Alert on lag slope and on the age of the oldest uncommitted record, with a threshold that knows about the nightly batch. Dashboard handler duration next to lag so the next incident starts with a cause. Partition count is a capacity decision recorded with the topic, not an accident.",
+    "followUps": [
+      "When does adding consumers do nothing? — When every partition already has a member. Extra consumers stay idle until you add partitions.",
+      "Why is a lag alert in minutes useful? — Record count hides a quiet partition whose oldest message is an hour old. Age is what billing feels.",
+      "Why not reset offsets to the tip? — You would skip every uncommitted order event. Lag is the backlog, not garbage, unless the business explicitly accepts the loss."
+    ]
+  },
+  {
+    "id": "mq-032",
+    "topicId": "messaging",
+    "order": 32,
+    "title": "A schema change rejects retained history",
+    "prompt": "A new .NET consumer requires a field that older records on a retained Kafka topic do not have, and a rolling deploy starts dead-lettering the backlog. How does schema compatibility decide who may deploy first?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "schema-evolution",
+      "kafka",
+      "versioning",
+      "dotnet"
+    ],
+    "spokenAnswer": "The new consumer is not backward compatible. Backward means a new reader can still read the records already on the log. We deployed the reader first, it met last week's payloads, and it dead-lettered them.\n\nI make the field optional with a default the new code understands, or I stop the bad deploy and put the tolerant reader back. Producers may add the field once readers can ignore its absence. A breaking shape is a new topic or a new message type, not a quiet edit to a retained one.",
+    "explanation": "Clarify: I ask whether a schema registry is in the path, what compatibility mode the subject uses, whether the failing records are new publishes or retained history, and whether producers were upgraded in the same window. I want one rejected payload and the consumer version.\n\nHypotheses: A required field was added and the consumer deployed first, so old records fail. An enum or a type changed incompatibly. The JSON serializer is configured to reject missing members. A registry in FULL or BACKWARD mode should have refused the schema registration, and someone bypassed it. Forward-incompatible data would be the opposite deploy order: old consumers reading new payloads.\n\nDiagnostics: Compare the schema of a failing offset with the schema the new binary expects. Registry compatibility checks, if present, show whether the new schema was registered as backward compatible. Consumer logs show a missing field rather than a broker error. Lag on the dead-letter topic climbs while the main group looks 'caught up' because it committed past the failures. That last part matters: we may already have skipped records into the dead-letter topic.\n\nFix: Roll the consumer back or ship a reader that treats the field as optional. Stop committing past failures you have not parked safely; if they are already on the dead-letter topic, replay them once the reader is tolerant. Do not rewrite history in place. Producers start writing the new field only after the tolerant reader is everywhere. If the change cannot be made optional, publish a new message type and let old records finish on the old path.\n\nPrevention: Backward compatibility is the rule for a retained log, because consumers are upgraded while old bytes are still unread. Add optional fields, do not reuse a field for a new meaning, and do not rename in place. Contract tests decode the previous schema with the new reader. The registry rejects incompatible registration. Dead-letter volume is an alert, not a quiet side path.",
+    "followUps": [
+      "What does backward compatibility require? — A new consumer must read data produced by the previous schema, including records still sitting in retention.",
+      "Who deploys first for a backward-compatible change? — Consumers that tolerate the old and the new payload, then producers that start writing the new field.",
+      "When do you use a new topic or type? — When the change cannot be read by the previous consumer and cannot be made optional, such as a new required meaning."
+    ]
+  },
+  {
+    "id": "mq-033",
+    "topicId": "messaging",
+    "order": 33,
+    "title": "Channel thread safety and recovery",
+    "prompt": "How should a .NET process share a RabbitMQ connection and its channels, and what does automatic connection recovery restore after a blip?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "dotnet",
+      "connection-recovery",
+      "publisher-confirms"
+    ],
+    "spokenAnswer": "I share one connection across the process. I do not share a channel. On client 6 the channel is IModel from CreateModel. On client 7 it is IChannel. Neither is safe for concurrent use. One loop owns publishes, confirms, and acks for that channel. Consumers get their own channel. I never publish on the channel that is inside a delivery callback.\n\nAutomatic recovery reconnects and can redeclare topology and consumers. It does not tell me which in-flight publishes landed. Those stay unpublished in the outbox until a confirm arrives on the new channel. Delivery tags from before the blip are dead.",
+    "explanation": "The connection object is documented as thread-safe and is the right singleton, created at startup and disposed on host shutdown. Channels are not. Two tasks calling BasicPublish on one IModel interleave frames. The symptoms are a closed channel, an unexpected frame, and confirm sequence numbers that no longer match the publish you think you sent. A lock around every channel call works and becomes a bottleneck. A single publisher loop fed by System.Threading.Channels is the shape I prefer.\n\nThere is a deadlock variant. The client needs to read frames to make progress. If a delivery callback publishes on the same channel and waits for a confirm, it can block the read that the confirm needs. Publishers and consumers do not share a channel. Acks are marshalled back onto the consumer's channel, not fired from random thread-pool continuations after an await.\n\nAutomaticRecoveryEnabled reconnects the connection, and topology recovery redeclares exchanges, queues, bindings, and consumers. It does not replay your unpublished business events and it does not complete confirms that were in flight. After RecoverySucceeded the relay resumes from SQL. Server-named exclusive queues come back with new names, so I do not cache those names. Consumer delivery tags reset.\n\nShutdown is the inverse. Stop consumers, drain or nack in-flight handlers, close channels, then close the connection, from ApplicationStopping. A short SIGTERM that kills a handler after an ack and before the commit is the bug we already designed the inbox to catch, but recovery is not a reason to ack early.",
+    "followUps": [
+      "What is safe to share across threads? — The connection. Each channel stays on one loop, with consumers and publishers separated.",
+      "What does topology recovery not restore? — In-flight publisher confirms and the knowledge of which publishes succeeded. The outbox is the source of those retries.",
+      "Why avoid publishing inside a delivery callback? — The callback can block the channel read that a confirm or an ack needs, and the client can deadlock.",
+      "What changed in RabbitMQ.Client 7? — The type is IChannel and the API is async. Concurrent use of one channel is still unsafe."
+    ]
+  },
+  {
+    "id": "mq-034",
+    "topicId": "messaging",
+    "order": 34,
+    "title": "Flow control and disk alarms",
+    "prompt": "What do RabbitMQ flow control, memory alarms, and disk alarms each stop, and how does a .NET publisher notice before checkout threads pile up?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "rabbitmq",
+      "flow-control",
+      "disk-alarms",
+      "operations"
+    ],
+    "spokenAnswer": "Flow control is credit between a connection and the broker. A publisher that outruns its queues blocks inside basic.publish. The TCP connection stays up, so a naive health check stays green while request threads stack on the publish.\n\nA memory alarm and a disk alarm block publishers more broadly. Disk means free space fell under disk_free_limit, and a node in alarm stops the cluster from accepting publishes it cannot safely store. I page on alarms and on blocked connections, and the outbox keeps growing in SQL until the broker accepts work again. I do not raise the watermark and walk away.",
+    "explanation": "Credit-based flow control protects a node from one fast publisher. The management UI shows the connection in flow. The .NET client blocks in the publish call, which is how a synchronous publish on the request path becomes a latency incident. The outbox relay should be the thing that blocks, on its own threads, while the API keeps committing SQL.\n\nThe memory alarm trips when the node passes the high watermark. Publishers block. Consumers can still ack, and acking is how unacked messages release memory. A high prefetch with a slow consumer is a common way to get here. Raising the watermark donates memory the OS needed and postpones the page.\n\nThe disk alarm trips under disk_free_limit, which has an absolute and a memory-relative form. Publishing stops because a broker that cannot persist will lie if it keeps accepting persistent messages. A quorum queue WAL on a full disk is an availability incident, not a metric blip. rabbitmq-diagnostics alarms and the management overview show which alarm is set. df on the node shows whether logs, the data directory, or a dump filled the volume.\n\nWhat I want the .NET side to do is fail the relay's confirm wait, leave the outbox row unpublished, and expose outbox age. A health check that only opens a TCP connection will not see a blocked publish. A check that notices blocked connections, or a relay that cannot complete a confirm, will.",
+    "followUps": [
+      "Why does the socket stay open during flow control? — The broker is applying backpressure, not dropping the connection. Publishes block; the connection can still look established.",
+      "What still works during a memory alarm? — Consumers can deliver and ack, which is how you drain. Publishers are the ones blocked.",
+      "What should grow while publishes are blocked? — Unpublished outbox rows in SQL, with an alert on age, so the business fact is not stuck only in a request thread."
+    ]
+  },
+  {
+    "id": "mq-035",
+    "topicId": "messaging",
+    "order": 35,
+    "title": "Log compaction and key-based state",
+    "prompt": "What does Kafka log compaction keep, what do tombstones do, and when would you refuse compaction for an order-event topic a .NET service depends on?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "kafka",
+      "log-compaction",
+      "keys",
+      "retention"
+    ],
+    "spokenAnswer": "Compaction keeps the latest record for each key and drops older ones in the background. I use it for current state: the latest address, the latest price, a changelog that a worker upserts into a table.\n\nA null payload is a tombstone. After the delete retention expires, the key can disappear. I refuse compaction as the only copy of order events. Those need the history, so they stay on a delete retention policy. Compaction is also not immediate, and it does nothing useful for records with a null key.",
+    "explanation": "cleanup.policy=compact rewrites old segments so that one key keeps its latest record. Consumers can still observe older values until the cleaner runs. That lag is why I do not tell a downstream service that an update is 'already gone' the moment a newer record is produced. min.compaction.lag.ms keeps a version around long enough for a slow consumer to see it.\n\nTombstones are records with a null value. They tell the cleaner the key should be removed. delete.retention.ms keeps the tombstone long enough for consumers to observe the delete. If you drop tombstones too fast, a consumer that was down can miss the delete and keep a stale row forever.\n\nKeys are mandatory for the feature to mean anything. A null key is not a stable identity, and compacting those records will not produce the current-state map you wanted. The .NET consumer of a compacted topic is an upsert by key, with a delete when it sees a tombstone, not an insert of every historical version.\n\nOrder events are a different topic. You need each state change to rebuild a projection or to audit. Compaction would keep 'the latest order snapshot' and throw away the steps. If I want both, I publish the event stream on a retained topic and a compacted snapshot beside it. compact,delete can bound a compacted topic by time as well, and I use that when even the latest key should expire.",
+    "followUps": [
+      "Is compaction immediate? — No. The cleaner runs in the background. A consumer can still read an older value for a key until the segment is compacted.",
+      "What is a tombstone? — A record with a null value for a key. After delete retention, the cleaner can remove the key entirely.",
+      "Why are null keys a problem? — Compaction decides what to keep per key. Without a key there is no current-state identity to preserve."
+    ]
+  },
+  {
+    "id": "mq-036",
+    "topicId": "messaging",
+    "order": 36,
+    "title": "Outbox polling versus CDC",
+    "prompt": "Compare a polling outbox relay with a CDC relay such as Debezium for a .NET service on SQL Server. When do you move from the poller to the log reader?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "outbox",
+      "cdc",
+      "sql-server",
+      "dotnet"
+    ],
+    "spokenAnswer": "I start with a poller I can debug with a SELECT. It leases unpublished rows, publishes, and marks them after the broker ack. Latency is about a poll interval, and the cost shows up in SQL.\n\nCDC, or Debezium on the transaction log, sees only committed inserts, keeps commit order, and does not add a polling query. I move to it when the poller is visible in Query Store or the latency budget is tighter than a poll loop can honestly hit. I do not run both, or every event is published twice.",
+    "explanation": "On SQL Server the safe poll is a lease, not a PostgreSQL SKIP LOCKED query copied into T-SQL. An UPDATE sets locked_by and locked_until on a batch of rows where published_utc is null and the lease is free, and the OUTPUT clause returns the rows this relay owns. A filtered index supports that lookup. After the confirm, I set published_utc. If the lease expires, another worker may publish again, which the inbox absorbs.\n\nThe poller's faults are operational and easy to see. A tight loop adds reads. A long interval adds delay. A poison row blocks the batch unless attempts are capped. Two pollers without a lease duplicate the publish. I can point at the unpublished rows during an incident, which is why I like this as the first design.\n\nCDC reads the log. SQL Server CDC or a Debezium connector captures the outbox insert after commit, so rolled-back transactions never appear. Ordering follows the log. The source CPU cost is lower than a hot poll. The new failure mode is connector lag, schema-history drift, and a connector that stops on a record it cannot convert, which blocks the pipeline the way a poison offset does. Permissions, the capture instance, and deploy of the connector are part of the design, not an afterthought.\n\nI drop the poller when CDC is live, or I filter so only one path publishes. Some teams keep the table as an audit log and let CDC be the only publisher, so there is no published_utc race. Either way the consumer is idempotent. CDC is still at-least-once into the broker. I move when measurement says the poller is the bottleneck, not because CDC sounds more senior.",
+    "followUps": [
+      "Why is SKIP LOCKED the wrong phrase on SQL Server? — That is PostgreSQL syntax. On SQL Server I take a lease with UPDATE and OUTPUT so two relays cannot own the same row.",
+      "What does CDC capture that a poller can miss? — Nothing the poller selects, if the poller is correct. CDC's gain is commit-ordered capture without the polling read, including only committed inserts.",
+      "What new incident does CDC add? — Connector lag or a stopped connector task. The outbox table looks fine while nothing is published, so I alert on connector lag specifically.",
+      "Can you run the poller and CDC together? — Only if one of them is disabled from publishing. Two publishers on the same rows duplicate every event."
+    ]
+  },
+  {
+    "id": "mq-037",
+    "topicId": "messaging",
+    "order": 37,
+    "title": "Single active consumer arguments",
+    "prompt": "Show the RabbitMQ queue arguments for a single active consumer on a quorum queue, and explain what failover does and does not guarantee to a .NET worker.",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "rabbitmq",
+      "single-active-consumer",
+      "quorum-queues",
+      "ordering"
+    ],
+    "codeLanguage": "yaml",
+    "code": "queue: billing.orders\ndurable: true\narguments:\n  x-queue-type: quorum\n  x-single-active-consumer: true\n  x-delivery-limit: 20\n  x-dead-letter-exchange: billing.poison\n",
+    "spokenAnswer": "Single active consumer means several .NET workers may subscribe, and only one of them receives deliveries. The others wait. If the active one cancels or dies, RabbitMQ promotes a standby.\n\nUnacked messages from the failed worker are redelivered. Order is much closer to single-consumer order than competing consumers give you, and it is still at-least-once across failover. Throughput is one worker. If I need both scale and per-key order, I shard by key or I use Kafka partitions, I do not pretend one SAC queue is a log.",
+    "explanation": "Approach: declare a durable quorum queue with x-single-active-consumer true, a delivery limit, and a dead-letter exchange. Standby consumers are connected and idle. They do not prefetch the backlog. Promotion happens when the active consumer's channel closes or it cancels, not when it is merely slow. A slow active consumer holds the queue. I still need prefetch, timeouts, and a health check that restarts a stuck process.\n\nFailover redelivers unacked messages to the new active consumer. Any side effect the old process committed before it acked will be seen again. The inbox stays mandatory. SAC reduces concurrent handling. It does not make the handler exactly-once, and the gap between promote and the first delivery is a pause the business will notice if the active pod is crash-looping.\n\nI use this when the aggregate order matters and the rate fits one worker: a per-tenant queue, or a small ordered command stream. I do not use it for the entire order firehose. Competing consumers scale that, and Kafka keys scale it with order inside the key. One SAC queue for every order in the company becomes the bottleneck I just chose on purpose.\n\nOutput: at most one consumer has unacked messages for this queue. After a kill, another registered consumer becomes active and receives the unacked set again. A poison message still hits x-delivery-limit and dead-letters instead of pinning the active consumer forever.",
+    "followUps": [
+      "Do standby consumers prefetch? — No. Only the active consumer receives deliveries. The others are waiting to be promoted.",
+      "What is redelivered on failover? — Messages the failed consumer had not acked. The new consumer must treat them as possible duplicates.",
+      "When is SAC the wrong scale plan? — When one consumer cannot carry the rate. Shard by key or move the ordered stream to Kafka partitions."
+    ]
+  },
+  {
+    "id": "mq-038",
+    "topicId": "messaging",
+    "order": 38,
+    "title": "What a bus framework does not hide",
+    "prompt": "At a conceptual level, what does a .NET bus framework such as MassTransit take off your plate on RabbitMQ, and which failure modes does your team still own?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "masstransit",
+      "rabbitmq",
+      "outbox",
+      "dotnet"
+    ],
+    "spokenAnswer": "A framework like MassTransit builds the RabbitMQ topology from message types, distinguishes publish from send, and gives me endpoint retry, delayed redelivery, and a saga for a long-running process. The EF outbox can store outgoing messages in the same SaveChanges as the business rows, which is the dual-write fix I would otherwise write by hand.\n\nIt does not change the broker into exactly-once. Redelivery still happens. I still need an inbox, a poison path, and alerts. I talk about those behaviors in an interview. I look up the current registration API for the version we run rather than reciting a fluent chain from memory.",
+    "explanation": "The useful part is convention. A published message is routed so every interested consumer can bind to it. A send targets one endpoint. The framework declares the exchanges and queues that match those choices, which removes a class of hand-written binding bugs and creates a new one: you need to know the convention before you debug the management UI. I describe the convention. I do not hardcode generated names I have not read from the running broker.\n\nRetry inside the consumer and redelivery through the broker are different. In-memory retry holds the delivery and runs the handler again before the message is settled. A crash in that window returns the message when the unacked delivery comes back. Delayed redelivery puts the message back on the broker and frees the worker. I want both budgets finite, then an error queue a human can see.\n\nThe transactional outbox integration enlists outgoing messages in the same database save as the entity changes. A dispatcher publishes them afterward. That is the same outbox pattern as a hand-rolled relay, with the same duplicate window if the process dies after the broker accepts the message. Sagas store process state and timeouts. They do not dedupe a handler that charges a card outside the saga transaction.\n\nKafka through a rider is a different model from the bus: consumer groups, partitions, and offsets, not a competing-consumer queue. I do not pretend the RabbitMQ retry story copies over unchanged. And I do not invent API shapes in a design review. I name the behavior, then I check the version's registration so the code matches the library we actually reference.",
+    "followUps": [
+      "What is the difference between retry and redelivery? — Retry runs the handler again before the delivery is settled. Redelivery puts the message back through the broker, often after a delay.",
+      "Does the framework outbox remove duplicates? — It closes the dual write. A crash after the broker accepts the message can still publish twice, so consumers stay idempotent.",
+      "Why not memorize the registration fluent API? — It moves between versions. The behaviors we need are stable; the method chain should be read from the version we run."
+    ]
+  },
+  {
+    "id": "mq-039",
+    "topicId": "messaging",
+    "order": 39,
+    "title": "Publishers block on a disk alarm",
+    "prompt": "Checkout threads are stuck and RabbitMQ shows a disk alarm on one node. Walk through how you tell disk from memory and flow control, how you free the node, and how the outbox comes back.",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "rabbitmq",
+      "disk-alarms",
+      "flow-control",
+      "outbox"
+    ],
+    "spokenAnswer": "A disk alarm means a node crossed disk_free_limit and the cluster will not keep accepting publishes it might have to store. I confirm the alarm before I touch watermarks. I free disk, I find which queue or log filled it, and I leave the data directory alone.\n\nCheckout should have been committing SQL, not blocking inside publish. If we have an outbox, those rows wait, and the relay drains them after the alarm clears. If checkout threads themselves are stuck in BasicPublish, that coupling is part of the fix after the node is healthy.",
+    "explanation": "Clarify: I ask which node, how full the volume is, whether the alarm is disk or memory, whether publishers are blocked cluster-wide, and whether the API publishes inline or through an outbox. I ask what changed: a consumer outage, a poison loop, a log flood, or a snapshot on the same disk.\n\nHypotheses: The data directory filled because consumers stopped and durable queues grew. Application logs or a core dump share the volume. A memory alarm is being misread as disk. Ordinary flow control on one connection is being misread as a cluster alarm. A quorum WAL grew faster than the disk budget we planned.\n\nDiagnostics: rabbitmq-diagnostics alarms and the management overview name the alarm. df and du show whether the Mnesia or quorum data directory, or an unrelated log, filled the disk. list_queues sorted by bytes shows the queue. Connection state distinguishes flow from blocked. Outbox age in SQL shows whether the business facts are safe in the database or stuck in request threads.\n\nFix: Free space by removing logs and dumps, not by deleting the broker data directory. Restore consumers so queues can drain. If a single replayable queue is the bulk and the business agrees, shovel or purge only that queue. Expand the volume if the watermark is honest and the data is legitimate. After publishes resume, run the outbox relay. Unpublished rows are the backlog. I do not raise disk_free_limit as a permanent fix on a full disk.\n\nPrevention: Alert on free disk well above the broker limit. Put logs on a volume that cannot starve the data directory. Cap message size by storing blobs elsewhere and publishing a URL. Page on consumer count and queue bytes. Keep publishes off the request thread so a blocked broker slows the relay and not the shopper.",
+    "followUps": [
+      "Why not delete the broker data directory? — That is the durable state of the queues. You would turn a full disk into lost messages, including ones already confirmed.",
+      "How do you tell a memory alarm apart? — rabbitmq-diagnostics alarms names it. Memory still allows consumers to ack. Disk means the node is protecting persistence.",
+      "What drains first after the alarm clears? — The outbox relay, oldest unpublished row first, with confirms, while you watch the disk so a full replay does not fill it again."
+    ]
+  },
+  {
+    "id": "mq-040",
+    "topicId": "messaging",
+    "order": 40,
+    "title": "A rolling deploy reprocesses a batch",
+    "prompt": "A Kubernetes rolling update of a .NET Kafka consumer reprocessed a batch of payments. Partitions moved and duplicates posted. How do you make the next deploy dull?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "kafka",
+      "rebalance",
+      "duplicates",
+      "dotnet"
+    ],
+    "spokenAnswer": "The deploy revoked partitions while handlers were mid-payment. Offsets for finished work were not committed on revoke, or the new owner started before the old pod stopped, so both posted. A rebalance is a duplicate generator unless the payment id is unique in our database and at the provider.\n\nI set a cooperative assignor, leave the group on shutdown, and commit finished offsets in the revoke path. I still keep the inbox. The deploy should duplicate nothing visible, even though the log will redeliver.",
+    "explanation": "Clarify: I ask how many pods moved at once, whether the assignor is eager or cooperative, whether preStop actually waits for the hosted service, and whether the duplicate is a second SQL row or a second capture at the payment provider. I want the partition assignment log from the deploy window.\n\nHypotheses: Eager rebalance revoked every partition and the commit interval had not flushed. max.poll.interval.ms was exceeded because a handler blocked through the probe, so Kubernetes killed the pod and the group thought it was dead. Static membership was off, so every restart reshuffled. The inbox unique key did not include the payment attempt, so a redelivery captured again.\n\nDiagnostics: Broker coordinator logs or the client logs show revoke and assign timestamps next to the duplicate payment ids. Pod events show whether the liveness probe killed a pod that was inside a handler. Offset commits in that minute are sparse. Provider idempotency logs show two keys or the same key used twice. Consumer-group describe during a later canary shows whether extra members are thrashing.\n\nFix: Stop the rollout. Ship the inbox, or pass a stable idempotency key to the provider, before you resume. Commit in the partitions-revoked handler for work whose SQL has committed, and cancel work that has not. Switch to cooperative sticky assignment. Add a preStop delay long enough for the consumer to leave cleanly. Roll one pod at a time. Raise the liveness timeout above the handler's worst case so a slow payment is not a crash.\n\nPrevention: group.instance.id for static membership when the pod name is stable. maxSurge and maxUnavailable set so you do not replace the whole group at once. An inbox keyed by payment id is the backstop, because even a perfect rebalance redelivers uncommitted offsets. Alert on rebalance rate during deploys, not only on lag.",
+    "followUps": [
+      "Why does cooperative assignment help? — It revokes only the partitions that move, so a rolling update does not stop every partition in the group.",
+      "What should the revoke handler commit? — Offsets for records whose side effect has already committed. In-flight work that has not committed should be cancelled and redelivered.",
+      "Why can a liveness probe cause duplicates? — It kills the process while the handler is still working, the group rebalances, and the new owner repeats the payment."
+    ]
+  },
+  {
+    "id": "mq-041",
+    "topicId": "messaging",
+    "order": 41,
+    "title": "A new key splits per-customer order",
+    "prompt": "After a change, debits for a single customer land out of order in a .NET projection. The Kafka key used to be the customer id and someone changed partitions or the key. How do you prove it and restore order?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "kafka",
+      "ordering",
+      "partitions",
+      "keys"
+    ],
+    "spokenAnswer": "Order was only ever true for one key on one partition. If the key changed from customer id to order id, or the partition count changed, a customer's new events hash elsewhere. The projection is now merging two logs by arrival time and calling it order.\n\nI prove it by printing partition and offset for one customer before and after the change. The repair is a sequence number inside the payload and a consumer that refuses to apply event n plus one until it has applied n. I do not silently change a key again.",
+    "explanation": "Clarify: I ask what the key was, what it is now, whether the partition count changed, and whether the projection assumes per-customer order. I ask for one customer id whose debits applied backwards, with offsets and partitions.\n\nHypotheses: The partitioner input changed, so the same customer now maps to a new partition while history remains on the old one. Partition count changed and the hash modulo changed. A null key started using the sticky partitioner, so bursts for one customer split. Two producers use different key formats, one padded and one not, which is a different hash. The projection sorts by processing time across partitions.\n\nDiagnostics: For the affected customer, log the partition of the last good event and the first bad one. kafka-consumer-groups and a short consume of both partitions show the two streams. The producer config history shows a partition-count edit or a key selector change in the same deploy. If both events share a partition and are still wrong, the bug is in the projection, not the key, and I stop blaming Kafka.\n\nFix: Freeze the key. Put a per-customer sequence, or the source aggregate version, in the payload. The projection stores the last applied sequence and buffers or dead-letters a gap instead of applying the later debit first. Rebuild the projection from retention if the bad apply cannot be unwound in place. Publish future events only on the restored key. Leave the stranded history where it is and let the rebuild read both partitions once, ordered by the sequence, not by the wall clock.\n\nPrevention: The partition key is a contract. Changing it or the partition count is a new topic or an explicit migration, not a config tweak. Contract tests fail if the key selector changes without a version bump. Document that global order does not exist and that per-customer order exists only while the key and partition count stay put.",
+    "followUps": [
+      "Can you merge the two partitions back into order? — Not by offset. Only a sequence or aggregate version inside the payload can order events that now live on different partitions.",
+      "What if both bad events are on the same partition? — Then the broker kept order and the projection reordered them. Look at the consumer, not the key.",
+      "How should a key change be shipped? — As a new topic or a planned migration with a sequence field already in place, not as a quiet edit to the running topic."
+    ]
+  },
+  {
+    "id": "mq-042",
+    "topicId": "messaging",
+    "order": 42,
+    "title": "Inbox check-then-insert loses the race",
+    "prompt": "Review this .NET inbox check. Two competing consumers handle the same redelivery and both insert the invoice. Where is the race, and what constraint closes it?",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "inbox",
+      "idempotency",
+      "dotnet",
+      "duplicates"
+    ],
+    "codeLanguage": "csharp",
+    "code": "var seen = await db.Inbox.AnyAsync(\n    row => row.Consumer == \"billing\" && row.MessageId == messageId,\n    cancellationToken);\nif (seen)\n{\n    channel.BasicAck(deliveryTag, multiple: false);\n    return;\n}\n\nawait invoices.CreateAsync(order, cancellationToken);\ndb.Inbox.Add(new InboxEntry\n{\n    Consumer = \"billing\",\n    MessageId = messageId,\n    ProcessedUtc = DateTime.UtcNow\n});\nawait db.SaveChangesAsync(cancellationToken);\nchannel.BasicAck(deliveryTag, multiple: false);\n",
+    "spokenAnswer": "Both workers can pass AnyAsync before either insert exists. Both create an invoice. The table does not even have to lack a unique key for that race to start; the read is not the write.\n\nI put a unique index on consumer plus message id, and I insert the inbox row in the same transaction as the invoice. A duplicate key means the other delivery committed, so I treat that exception as success and ack. I do not ack before that transaction commits.",
+    "explanation": "Bug: AnyAsync and the later insert are not atomic. Two deliveries, two pods, or two threads can all observe absence and all call CreateAsync. The invoice write is also outside the inbox transaction. If CreateAsync commits through its own connection and SaveChanges then fails, the retry creates a second invoice because the key was never stored.\n\nThe constraint is a unique index on consumer and message id. The handler starts one database transaction, inserts the inbox row, inserts the invoice, and commits. The unique violation is the expected duplicate path: roll back, ack the broker, and do not call the payment provider. Catching that exception after a successful separate invoice write is too late, which is why they share the transaction.\n\nAck stays after the commit. The code acks inside the seen branch before any lock is held, which is fine only if seen is trustworthy. It is not. It also acks after CreateAsync and SaveChanges, so a crash between them redelivers, which is correct only when the unique key and the invoice committed together.\n\nOutput: one invoice row and one inbox row per message id. The second delivery raises a duplicate-key conflict, writes nothing, and acks. A rollback leaves neither row and leaves the message unacked so a transient SQL failure can retry.",
+    "followUps": [
+      "Why does AnyAsync fail open under concurrency? — Both transactions can read before either insert is visible, so both decide the message is new.",
+      "What belongs in the same transaction? — The inbox insert and the invoice insert. A unique violation then rolls both back.",
+      "When do you ack the duplicate path? — After you know the first transaction committed, which the unique violation tells you, and not before.",
+      "Does this race exist on Kafka too? — Yes. Redelivery and a second pod make the same check-then-act bug. The broker does not supply the unique constraint."
+    ]
+  }
+]

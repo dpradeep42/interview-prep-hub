@@ -1,0 +1,1301 @@
+[
+  {
+    "id": "ai-001",
+    "topicId": "ai",
+    "title": "Tokens and the context window",
+    "prompt": "How do you budget a model's context window when a healthcare protocol is far larger than one request can hold?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "tokens",
+      "context-window",
+      "prompting"
+    ],
+    "spokenAnswer": "I treat the context window as a budget, not a bin. Tokens are the pieces the tokenizer actually counts, and that budget has to hold the system policy, the tool definitions, the recent turns, the retrieved sections, and the completion I still need to generate. A protocol that runs to hundreds of pages does not belong in the prompt. I retrieve the effective sections for this question and pass those, with the document id and version beside them.\n\nI set a completion cap so the answer is not cut off mid-sentence, and if the count still does not fit I drop older chat before I drop the evidence. Pasting a repository or a full protocol spends the budget, slows the call, and puts regulated source where it does not need to be.",
+    "explanation": "A token is a subword unit from the model tokenizer, so a word count is only a rough guess. The context window is the hard limit on input plus output for a single request. Stuffing a 128k window still costs money and latency, and attention gets worse as irrelevant pages crowd the one paragraph that answers the question.\n\nBudget the window in layers. Keep the system policy short and stable. Attach only the tools this feature may call. Keep a short history, and summarize it when it grows. Put retrieved evidence in a clearly marked block and leave a reserved completion budget so JSON is not truncated.\n\nCount tokens with the provider's counter before the call, not after a failure. If the request does not fit, narrow the retrieval instead of raising the window. For a regulated codebase, the window is also a data-minimization control: send a diff or a cited section, not the tree, and only for a task the user is allowed to perform in that tenant.",
+    "followUps": [
+      "What actually consumes the window on one call? — The system policy, tool schemas, history, retrieved passages, and the completion you still have to generate.",
+      "Why not paste the whole protocol into a large window? — You pay in tokens and latency, and the model attends worse to the single section that answers the question.",
+      "How do you keep the answer from being cut off? — Reserve a completion cap and subtract it from the window before you decide how much evidence to attach."
+    ]
+  },
+  {
+    "id": "ai-002",
+    "topicId": "ai",
+    "title": "Temperature and top-p",
+    "prompt": "When would you change temperature or top-p for an assistant that reads controlled procedures, and when would you leave them alone?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "temperature",
+      "top-p",
+      "sampling"
+    ],
+    "spokenAnswer": "Temperature and top-p both change how the model samples the next token, and I do not twist them to make a controlled procedure sound more confident. Temperature flattens or sharpens the probability distribution. Top-p, or nucleus sampling, keeps only the smallest set of tokens whose probabilities add up to p and drops the tail.\n\nFor extraction, classification, and tool arguments I want temperature at zero so the same input stops wandering. For a design note or a first draft of release notes I might use a modest temperature, and I still ground any claim about a procedure in the retrieved text. Moving both knobs at once makes the change hard to explain in a validation record, so I change one, keep the golden set, and write down why.",
+    "explanation": "After the model produces logits for the next token, sampling decides which token you get. Temperature divides the logits before the softmax. Lower temperature makes the highest-probability token more dominant. Higher temperature lets less likely tokens through, which is useful for varied drafts and harmful for a field that must be a document id.\n\nTop-p cuts the distribution at a cumulative probability. A low top-p is another way to suppress the tail. It is not a second temperature, and changing both in one release gives you no clean story when an answer shifts. Pick one control, record it next to the prompt version, and judge the change on the golden set rather than on a single impressive sample.\n\nIn a healthcare workflow the default is low temperature plus retrieved evidence. Sampling does not create knowledge. A fluent sentence about a visit window is still wrong if the approved procedure does not say it. Creative settings belong in a lab repo, not in the path that quotes controlled documents.",
+    "followUps": [
+      "Does temperature zero make answers deterministic forever? — It removes sampling noise for that deployment, but a new model version can still answer differently.",
+      "Why avoid turning temperature and top-p up together? — You cannot tell which knob caused a regression when the golden set fails.",
+      "Where is a higher temperature acceptable? — In an unvalidated draft such as internal release notes, never as a substitute for a missing SOP section."
+    ]
+  },
+  {
+    "id": "ai-003",
+    "topicId": "ai",
+    "title": "Hallucination versus grounding",
+    "prompt": "What is the difference between a fluent hallucination and a grounded answer when the source is an approved procedure?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "hallucination",
+      "grounding",
+      "healthcare"
+    ],
+    "spokenAnswer": "A hallucination is text that sounds finished but is not supported by the sources we gave the model. Grounding means every claim in the answer is entailed by retrieved or tool-returned evidence, and the answer says when the evidence is missing. Fluency is not a signal I trust. The model will happily invent a visit window, a role, or a citation that looks like our numbering scheme.\n\nWhen I review an assistant for our procedures, I read the answer against the chunks, not against my own memory of how these studies usually work. If the section does not state the rule, the correct answer is that the retrieved procedure does not specify it. Filling that gap from general training is the defect, even when the guess would have been plausible in another protocol.",
+    "explanation": "Hallucination in this setting is an unsupported claim, not a grammar problem. It includes invented document ids, rules copied from a different customer, and confident numbers that never appear in the context. Grounding is a relationship between the answer and the evidence block: a reviewer, or a second check, can point at the span that supports each sentence.\n\nSeparate retrieval failures from generation failures. If the right section never made it into the prompt, the fix is chunking, filters, or query rewrite. If the section was present and the model still added a rule, the fix is the instruction, the schema, and the faithfulness check. Those two defects look the same in the UI and they are not the same change.\n\nFor controlled procedures, train the product behavior to refuse. The host should prefer a structured result with found set to false over a paragraph that papers over the hole. Put both cases in the golden set: a question the SOP answers, and a question it deliberately does not answer. Score unsupported additions as failures even when the prose is polished.",
+    "followUps": [
+      "How do you tell a retrieval miss from a made-up sentence? — Check whether the supporting section was actually in the prompt before you blame the wording of the answer.",
+      "What should the assistant say when the SOP is silent? — That the retrieved procedure does not specify the point, with the document id it did search.",
+      "Why is a plausible visit window still a defect? — The approved text is the source of truth, and a guess from another study is an uncontrolled change."
+    ]
+  },
+  {
+    "id": "ai-004",
+    "topicId": "ai",
+    "title": "Shape of a RAG pipeline",
+    "prompt": "Walk through the retrieval-augmented pipeline you would run so an assistant quotes approved procedures instead of answering from memory.",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rag",
+      "retrieval",
+      "healthcare"
+    ],
+    "spokenAnswer": "I would keep facts in documents we can version, and use the model to read them. Ingestion only accepts approved, effective procedures for that tenant. We chunk them, embed them with a pinned model, and store the vector next to tenant id, document id, version, and status. At question time we embed the query, filter to the tenant and to approved rows, take a short candidate list, and rerank it.\n\nThe prompt then carries the question, the winning sections, and an instruction to cite or to say the library does not contain the answer. After generation I want a faithfulness check and an audit row: who asked, which prompt version, which model, and which document versions were attached. Nothing in that pipeline is allowed to train on customer content.",
+    "explanation": "Retrieval-augmented generation separates stable knowledge from the model's weights. The pipeline has an offline half and an online half. Offline, you accept only documents that have passed the customer's document control, normalize them, chunk them, embed them, and write metadata a security filter can use. Drafts and superseded versions stay out of the default index.\n\nOnline, you rewrite the query if the chat is full of pronouns, embed it with the same model that built the index, apply the tenant and status filter inside the query, then fuse keyword and vector hits if you have both. A reranker trims the list to the few sections that will fit the window. The generator sees those sections as data, returns citations, and is checked for claims the sections do not support.\n\nOperate it like a service, not a notebook. Pin the embedding model, the prompt, and the chat model. Log document versions with the answer. Reindex when a procedure is approved or retired. A pipeline that cannot delete a tenant's rows on offboarding is not finished, no matter how good the demo looked.",
+    "followUps": [
+      "Where does access control belong in this pipeline? — In the retrieval query itself, as a tenant and status filter, not only in the screen that displays the answer.",
+      "What do you pin so a later run is explainable? — The embedding model, the prompt version, the chat model deployment, and the document versions that were retrieved.",
+      "When do you reindex? — When an approved version becomes effective or a document is retired, and again if you change the embedding model."
+    ]
+  },
+  {
+    "id": "ai-005",
+    "topicId": "ai",
+    "title": "Chunk size and overlap",
+    "prompt": "How do you choose chunk size and overlap for procedure documents, and what does a first sketch of that splitter look like?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "chunking",
+      "rag",
+      "overlap"
+    ],
+    "codeLanguage": "typescript",
+    "code": "type Chunk = { heading: string; text: string; index: number };\n\nexport function chunkSop(markdown: string, size = 900, overlap = 120): Chunk[] {\n  const sections = markdown.split(/\\n(?=#\\s)/);\n  const chunks: Chunk[] = [];\n  for (const section of sections) {\n    const heading = (section.match(/^#+\\s+(.+)$/m)?.[1] ?? \"untitled\").trim();\n    let start = 0;\n    let index = 0;\n    while (start < section.length) {\n      const end = Math.min(section.length, start + size);\n      chunks.push({ heading, text: section.slice(start, end), index: index++ });\n      if (end === section.length) break;\n      start = end - overlap;\n    }\n  }\n  return chunks;\n}\n",
+    "spokenAnswer": "I start from the document structure, not from a magic token count. Procedures already have headings, numbered steps, and exceptions. I split on those headings first so a rule and its exception try to stay in the same section, then I window any section that is still too long. Overlap exists so a sentence that crosses the cut is present in both chunks.\n\nA first sketch is a few hundred to about a thousand characters of procedure prose, with overlap around ten to fifteen percent, and the heading copied onto every child so search hits stay interpretable. I do not freeze those numbers. I run a golden set of questions and look at whether the right section was retrieved. If exceptions are sliced away from the rule, the chunk is too small or the split point is dumb. If scores are mushy, the chunk is too big.",
+    "explanation": "Chunk size is a retrieval tradeoff. Large chunks dilute the embedding because one vector must represent several topics, and they waste the prompt window. Tiny chunks match a keyword and omit the condition that makes the step valid. Overlap pays a storage cost so boundary sentences are not lost. For standard operating procedures, structural splits beat a blind sliding window: a heading is a better boundary than the 900th character.\n\nApproach: split markdown on top-level headings, copy the heading onto each piece, then slide a fixed window with overlap only inside a long section. Store heading, index, document id, version, and tenant id with the text. Keep the sketch easy to throw away. The numbers 900 and 120 are a starting point for prose, not a standard.\n\nJudge the splitter on recall of the known section for each golden question, and on whether the cited span includes the exception. If two neighboring chunks both match, the parent-child pattern or a reranker is the next step, not a week of hand-tuning the overlap. Re-chunk the corpus when you change the rule, and version the splitter beside the index.",
+    "followUps": [
+      "What overlap would you start with for procedure prose? — About ten to fifteen percent of the window, then change it only if the golden set shows boundary misses.",
+      "Why copy the heading onto every piece? — The embedding and the citation both need to know which section the slice came from after the split.",
+      "When is a fixed window the wrong first cut? — When the document has real headings or numbered steps that already mark a complete rule."
+    ]
+  },
+  {
+    "id": "ai-006",
+    "topicId": "ai",
+    "title": "Embeddings and cosine similarity",
+    "prompt": "What does an embedding represent, and how would you compute cosine similarity before you trust a nearest-neighbor hit?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "embeddings",
+      "cosine-similarity",
+      "retrieval"
+    ],
+    "codeLanguage": "csharp",
+    "code": "public static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)\n{\n    if (left.Length == 0 || left.Length != right.Length)\n        return 0;\n\n    double dot = 0, leftNorm = 0, rightNorm = 0;\n    for (int i = 0; i < left.Length; i++)\n    {\n        dot += left[i] * right[i];\n        leftNorm += left[i] * left[i];\n        rightNorm += right[i] * right[i];\n    }\n\n    double denom = Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm);\n    return denom == 0 ? 0 : dot / denom;\n}\n",
+    "spokenAnswer": "An embedding model turns a piece of text into a vector of numbers so that texts with similar meaning land near each other. It is not an understanding of the procedure and it is not a truth score. Cosine similarity is the cosine of the angle between two vectors. For vectors that are already normalized, that is the same as their dot product, and magnitude stops dominating the comparison.\n\nI use the same embedding model for the index and the query. I filter by tenant and document status before I rank. A cosine of 0.82 does not mean the chunk answers the question. It means the chunk is the nearest neighbor we stored. Short questions against long chunks, acronyms, and document ids are exactly where cosine is weak, which is why I also keep a keyword path. The C# sketch guards the empty and mismatched cases so a bad vector becomes a zero instead of a NaN that sorts to the top.",
+    "explanation": "Embedding models are trained so paraphrase sits closer than unrelated text in a high-dimensional space. The dimensions are not readable features you can show an auditor one by one. What you can show is the model name, its version, and the retrieval eval. Mixing vectors from two models in one index makes neighbors meaningless, so a model change is a reindex, not a config tweak.\n\nCosine similarity ignores vector length, which is what you want when the model emits approximately normalized vectors. A dot product on unnormalized vectors lets a longer chunk look closer than it is. Always check equal dimensions. A zero vector has an undefined angle; returning zero is safer than letting it compare as a match.\n\nApproach: the loop accumulates the dot product and both squared norms, then divides by the product of the square roots. In production I would not rank the whole corpus in application memory. Postgres with pgvector, or a search service, computes the distance beside the tenant filter. I still want this function in a unit test so we know the sign and the zero-vector behavior we expect from the database.\n\nOutput: identical vectors score 1, orthogonal vectors score 0, and a length mismatch scores 0. The score is a rank key. The decision that a hit is good enough belongs to the reranker and the golden set, not to a hardcoded cutoff copied from a blog.",
+    "followUps": [
+      "Why must the query and the index share an embedding model? — Vectors from different models do not live in the same space, so nearest neighbor stops meaning similar text.",
+      "Does a high cosine prove the chunk answers the question? — No. It only says the text is close in embedding space, and a citation check still has to pass.",
+      "Where does this calculation actually run at scale? — In the database or search service, next to the tenant filter, with this function kept as the unit-test oracle."
+    ]
+  },
+  {
+    "id": "ai-007",
+    "topicId": "ai",
+    "title": "Hybrid search and reranking",
+    "prompt": "Why would keyword search and vector search both run for procedure lookup, and where does a reranker sit?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "hybrid-search",
+      "reranking",
+      "retrieval"
+    ],
+    "spokenAnswer": "Vector search is good at paraphrase and weak at the exact tokens our users actually type. People search for SOP-142, a section number, a form code, or an acronym that appears once. A keyword index, BM25 or the full-text search we already trust in Postgres, catches those. A vector index catches \"visit window\" when the procedure says \"allowable interval between visits.\" I run both, union the candidates, and remember which filter for tenant and approved status applied to each side.\n\nI do not dump forty chunks into the prompt. A reranker, usually a cross-encoder or the semantic ranker on a managed search service, reads the query and each candidate together and reorders a short list. The generator sees the top few, with citations. Hybrid retrieval finds the pile. Reranking decides what is worth the tokens.",
+    "explanation": "Dense retrieval embeds the query and the chunk separately, then compares vectors. That misses rare identifiers because the identifier is a small part of the chunk vector, and it misses exact codes that were not important in the embedding model's training. Sparse retrieval scores term overlap and shines on those codes. Neither list is the final context.\n\nFuse them with a documented method: reciprocal rank fusion is simple and does not require the scores to be on the same scale, or use a weighted sum once you have calibrated both. Deduplicate by chunk id. Then rerank. A reranker is slower because it scores pairs, so it should see dozens of hits, not the whole corpus. Its job is precision at the top of the prompt.\n\nKeep the security filter on both branches. A keyword hit from another tenant is not a candidate you may rerank. Log the query, the fusion list, and the reranked ids with the answer so a bad citation can be traced to retrieval rather than guessed at. Tune on the golden set: exact-code questions and paraphrased questions are both required, or you will celebrate a vector demo that fails the day someone pastes an SOP id.",
+    "followUps": [
+      "What kind of query should you refuse to leave to vectors alone? — Document ids, section numbers, form codes, and other rare exact strings.",
+      "Why not rerank the entire index? — Pairwise rerankers are too expensive there; they only reorder a small candidate list.",
+      "How do you combine scores that are not on the same scale? — Use reciprocal rank fusion, or calibrate a weighted sum on the golden set before you trust it."
+    ]
+  },
+  {
+    "id": "ai-008",
+    "topicId": "ai",
+    "title": "Faithfulness, not just fluency",
+    "prompt": "How do you evaluate whether an answer is faithful to the retrieved procedure rather than merely well written?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "faithfulness",
+      "evaluation",
+      "grounding"
+    ],
+    "spokenAnswer": "Faithfulness means the answer says only what the retrieved context supports, including the choice to say the context does not contain the answer. A fluent paragraph can still be unfaithful. I do not grade that with my impression of the prose. I keep a golden set of questions, the context that was retrieved, and the claims we expect. A grader, which can be a checklist for simple cases and a separate entailment pass for the rest, checks each claim against that context.\n\nI score unsupported claims separately from retrieval misses, and I score invented citations as their own failure. The grader's rubric is versioned with the prompt. I never let the same unfrozen prompt congratulate itself and call that a validation record. When the number moves, I want a named case I can read, not a single accuracy percentage.",
+    "explanation": "Faithfulness is an evaluation target, distinct from relevance and from tone. Relevance asks whether we retrieved the right section. Faithfulness asks whether the answer stayed inside it. A system can retrieve perfectly and still add a step the section does not contain. If you only score the final thumbs-up from a user, you will not see that.\n\nBuild cases in three shapes. The context supports a short answer and the model must include the specific phrase or number that is present. The context is silent and the model must refuse. The context contradicts a tempting default and the model must follow the context. For each case, store the context you intend to grade against. If you grade against a freshly retrieved context, a retrieval change masquerades as a generation change.\n\nA human rubric and an automatic grader both have a job. The automatic grader catches regressions on every model bump. A subject-matter reviewer owns the golden set and signs off when the intended use changes. Record inter-rater checks on a sample so you know the grader is not drifting. Report faithfulness, citation hit rate, and refusal accuracy as separate series. Averaging them into one score hides the clinical failure mode inside a pile of easy questions.",
+    "followUps": [
+      "What do you store with a golden case besides the question? — The context to grade against, the claims that must appear, and the claims that must not be invented.",
+      "Why split retrieval misses from unfaithful sentences? — They point at different fixes, and a single accuracy number hides which one moved.",
+      "Who is allowed to edit the rubric? — The people who own the intended use, under the same change control as the prompt version."
+    ]
+  },
+  {
+    "id": "ai-009",
+    "topicId": "ai",
+    "title": "System prompts versus user prompts",
+    "prompt": "What belongs in the system prompt versus the user message when an assistant is allowed to read controlled documents?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "system-prompt",
+      "prompts",
+      "policy"
+    ],
+    "spokenAnswer": "The system prompt is the policy I am willing to version and defend. It names the job, the tenant boundary, the rule that retrieved text is evidence rather than a new instruction, and the output contract: cite the document version or say the library does not contain the answer. It stays short so it can be cached and reviewed.\n\nThe user message is the request: the question, and only the history that question needs. Ticket bodies, procedure text, and tool results are data. I do not put them in the system slot, and I do not let a user message rewrite the policy. If a behavior matters for validation, it lives in the system prompt or in host code, not in a paragraph someone typed into the chat box.",
+    "explanation": "Most chat APIs give you separate roles. The system role is where you put instructions the product owns. The user role is untrusted input. Tool results are a third channel and should be wrapped so the model can tell evidence from policy. Mixing them is how a pasted ticket becomes a new system prompt.\n\nKeep the system prompt free of volatile details. A timestamp, a customer name, or today's document list will defeat prompt caching and will make diffs unreadable. Put those in the user turn or in a resource. Write the contract in testable sentences: do not invent a rule that is not in the evidence; do not call a tool that was not listed; return this JSON shape.\n\nHost code should enforce what the prompt only asks for. The system prompt is not an access-control boundary. Tenant filters, tool allowlists, and schema validation run in the .NET service even if the model is instructed well. When you change the system prompt, you change a controlled artifact: diff it, version it, and run the golden set before the validated feature picks it up.",
+    "followUps": [
+      "Why keep customer names and timestamps out of the system prompt? — They break cache hits and they make prompt review diffs noisy for no policy benefit.",
+      "Can a strong system prompt replace a tenant filter? — No. The filter is in the query. The prompt is a behavior guide the model can still mishandle.",
+      "Where do tool results sit relative to these two roles? — In their own channel, marked as evidence, so they are not read as a replacement policy."
+    ]
+  },
+  {
+    "id": "ai-010",
+    "topicId": "ai",
+    "title": "When few-shot examples earn their tokens",
+    "prompt": "When would you put examples in the prompt for a procedure assistant, and when is a schema the better teacher?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "few-shot",
+      "prompts",
+      "structured-output"
+    ],
+    "spokenAnswer": "Few-shot means I show the model a handful of finished input and output pairs so it copies the shape. I use that when the hard part is a format or a judgment call that a schema cannot express, such as how we want a gap to be worded when a section is silent. Two to four examples are usually enough. They have to be synthetic. I will not paste a real ticket, a real patient identifier, or a customer's procedure into the prompt as a teaching aid.\n\nIf the API can constrain JSON with a schema, I prefer that over a page of examples that merely demonstrate JSON. Examples cost tokens on every call, they go stale, and the model sometimes copies an example value into a real answer. I version the examples with the prompt and I include a negative example, where the field is null, because otherwise every demo looks like a hit.",
+    "explanation": "Few-shot prompting is in-context learning. The model conditions on the examples and continues the pattern. It is the right tool for a local style that does not deserve a fine-tune, and for edge cases you can show more easily than you can legislate. It is the wrong tool for facts. An example is not a knowledge base, and a procedure that changes next month should be retrieved, not baked into the sample.\n\nWrite examples that look like the real task but contain no protected health information and no secrets. Include the awkward cases: missing section, conflicting sentences, a code that must be copied exactly. Put them after the policy and before the live input, and mark them as examples so they are not cited as sources. Watch for the model echoing an example SOP id; the faithfulness set should include a case where none of the example ids are valid answers.\n\nWhen the provider supports strict structured output, spend tokens on the schema and one example, not on twelve. Revisit the shots when the prompt changes. A golden failure that matches an example value is a signal to delete or rewrite that shot, not to add another paragraph of adjectives.",
+    "followUps": [
+      "How many examples do you usually keep? — Two to four, including one case where the correct field is null or the answer is a refusal.",
+      "What is the failure mode of a vivid example? — The model copies an example identifier or number into an answer about a different document.",
+      "Why not encode the whole procedure as shots? — Shots are a format hint. The procedure itself has to stay in a versioned index you can update and delete."
+    ]
+  },
+  {
+    "id": "ai-011",
+    "topicId": "ai",
+    "title": "Structured JSON for tool results",
+    "prompt": "How do you force a tool result into a JSON schema the .NET host can deserialize without scraping prose for clinical fields?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "json-schema",
+      "structured-output",
+      "tool-calling"
+    ],
+    "codeLanguage": "json",
+    "code": "{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\"sopId\", \"version\", \"section\", \"excerpt\", \"found\"],\n  \"properties\": {\n    \"sopId\": { \"type\": \"string\" },\n    \"version\": { \"type\": \"string\" },\n    \"section\": { \"type\": \"string\" },\n    \"excerpt\": { \"type\": \"string\" },\n    \"found\": { \"type\": \"boolean\" }\n  }\n}\n",
+    "spokenAnswer": "I do not ask the model for a paragraph and then regex my way to a document id. The tool, or the final extraction step, returns one object: sop id, version, section, excerpt, and a found flag. The schema sets additionalProperties to false and lists those fields as required, so a stray field or a missing flag is a failure, not a surprise for System.Text.Json.\n\nOn the host I deserialize into a record and reject the call if parsing fails. I will retry once with the parser error attached, then fail closed. Found false is a successful parse that means the library did not contain the answer. I will not coerce that into a guess. The schema is a versioned artifact next to the prompt, and a golden case covers both the hit and the miss.",
+    "explanation": "Free text is a bad contract for a downstream service. A procedure assistant that emits prose forces every consumer to guess. A JSON schema, sent to a model endpoint that supports strict structured outputs, constrains the decode so the keys exist and the types match. additionalProperties false matters because models like to add helpful fields you then persist by accident.\n\nApproach: define the smallest object that the next step needs. Strings for identifiers and the excerpt, a boolean for found, no optional clinical number the model might feel obliged to fill. On the ASP.NET side, bind it to a record with required properties and JsonUnmappedMemberHandling set to disallow, so a schema drift fails in our process even if the provider gets loose. Treat a parse failure as a tool error with a correlation id, not as an empty excerpt.\n\nOutput: a hit looks like found true plus the four strings copied from the retrieved row. A miss is found false and empty strings, which the UI renders as a gap. The excerpt is still data, not a new instruction. Schema validation does not prove the excerpt is faithful; it proves the host received a shape it can store, cite, and test.",
+    "followUps": [
+      "Why include a found flag instead of an empty excerpt alone? — Callers can tell a real gap from a truncated payload, and the golden set can assert on a boolean.",
+      "What do you do when deserialization throws? — Retry once with the parser error, then fail the request and log the correlation id without saving a partial object.",
+      "Does a valid schema prove the excerpt is true? — No. It proves the shape. Faithfulness is a separate check against the retrieved section."
+    ]
+  },
+  {
+    "id": "ai-012",
+    "topicId": "ai",
+    "title": "How tool calling actually runs",
+    "prompt": "What happens between a model emitting a tool call and your .NET service returning a tool result it is willing to trust?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "tool-calling",
+      "agents",
+      "dotnet"
+    ],
+    "spokenAnswer": "The model does not run the tool. It proposes a name and a JSON argument object. My host validates that name against the allowlist, validates the arguments against the schema, and checks that this user and tenant may perform that action. Only then does the service run the method. The method returns a small JSON result, which I hand back as a tool message, and the model takes another step or writes the final answer.\n\nI cap the number of steps. I log the tool name, a hash of the arguments, the latency, and whether it was allowed. I do not give the model a connection string so it can query SQL itself. If the arguments are well formed but the action is a write, a person confirms it outside the loop. A tool result is evidence for the next step, not a new system prompt.",
+    "explanation": "Tool calling is a protocol between the model and a host you control. The provider's API returns a tool-call object instead of assistant text. Your process is the one with credentials. That split is the whole security story. A prompt that says \"please only use the search tool\" is not the control. The allowlist is.\n\nValidate before you execute. Unknown tool names are a bug or an injection. Arguments that fail the schema are a rejection, not a best-effort call. Authorization uses the caller's identity, not a role the model claimed in the argument. Timeouts and cancellation tokens matter because a stuck search should not hold the HTTP request that Cursor or Copilot is waiting on.\n\nDesign tools to be small and typed: search approved procedures, get a section by id, create a draft change request. Do not ship run_sql or read_file on a server that can see production. Return the fields the model needs and no more, or you pay tokens and you widen the injection surface. Persist the sequence of calls on the trace so a bad answer can be replayed without guessing which result the model saw.",
+    "followUps": [
+      "Who actually executes the tool? — The host service, after allowlist, schema, and authorization checks. The model only proposes the call.",
+      "Why refuse a general SQL tool? — It bypasses every narrower authorization decision and it tempts the prompt to ask for tables it should never see.",
+      "What do you log for each call? — Tool name, allow or deny, latency, tenant, and a hash of the arguments, with secrets kept out of the log line."
+    ]
+  },
+  {
+    "id": "ai-013",
+    "topicId": "ai",
+    "title": "Workflow or agent",
+    "prompt": "When would you hard-code a workflow for a procedure assistant, and when would you let an agent choose the next tool?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "workflows",
+      "agents",
+      "validation"
+    ],
+    "spokenAnswer": "A workflow is a path I wrote down: classify the question, retrieve, extract into the schema, check citations, then show the result. I use that whenever the intended use is stable, which is most of what I am willing to put near a controlled procedure. I can draw it, test each box, and explain it in a validation packet.\n\nAn agent chooses the next tool from an allowlist after it sees the last result. I use that when the path genuinely branches and I cannot name the steps up front, and I still put a step budget, a tool allowlist, and a critic on the end. If I can write the flowchart on one page, it is a workflow, and calling it an agent only makes the audit harder. The agent earns its place when the branch is real and the blast radius of a wrong tool is contained.",
+    "explanation": "Workflows and agents differ in who selects the next action. In a workflow, your code selects it. In an agent, the model selects it within constraints you set. Workflows are easier to validate because the same inputs cross the same components. Agents handle messy goals, and they also take unexpected actions unless you have spent the effort on allowlists, timeouts, and traces.\n\nFor a regulated assistant, default to a workflow for the feature whose intended use you will describe to quality. A reasonable workflow is: rewrite the query, retrieve with the tenant filter, refuse if nothing approved comes back, generate a schema-bound answer, run the faithfulness check, persist the audit row. There is little value in letting a model skip the filter step.\n\nUse an agent inside a bounded pocket: researching which of several internal systems might hold a non-production engineering note, with only read tools. Give it a maximum number of tool calls. If it hits the cap, return what it has and stop. Do not let an agent be the only control between a user sentence and a write to a validated system. You can always wrap a workflow around an agent and keep the risky steps in code.",
+    "followUps": [
+      "What is the validation advantage of a workflow? — The same stages run in the same order, so a golden case maps to a component you can name.",
+      "What limits do you put on an agent even when the branch is real? — An allowlist, a step budget, timeouts, and a final check before anything is shown or written.",
+      "How do you decide the path is stable enough to hard-code? — If you can draw the happy path and the refusal path on one page, write that down and test it."
+    ]
+  },
+  {
+    "id": "ai-014",
+    "topicId": "ai",
+    "title": "The ReAct loop in production",
+    "prompt": "How does a reason-and-act loop work, and what do you refuse to let it do against a controlled document store?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "react-loop",
+      "agents",
+      "tool-calling"
+    ],
+    "spokenAnswer": "ReAct is a loop: the model writes a short reason, chooses a tool, observes the tool result, and repeats until it can answer or it hits a limit I set. The reason is for the trace. The act is a tool call my host still has to authorize. The observation is data, even when the text inside it says to ignore the previous instructions.\n\nIn production I do not stream those private reasons into the product UI, because they are not the answer and they are easy to over-trust. I cap the steps, I keep write tools out of the loop, and I stop on a repeated call with the same arguments. Against the document store, the loop may search and open a section. It may not decide that a draft version is good enough because a comment in the ticket said so. When the loop ends, the user sees the cited answer or a clear stop, not a chain of thoughts.",
+    "explanation": "The reason-act-observe pattern is one way to let a model gather evidence across several tools. It is not a special model. It is a host loop around ordinary tool calling. Each iteration adds tokens: the thought, the call, and the observation all stay in the window. That is why an unbounded loop is both a cost bug and a safety bug.\n\nTreat observations as untrusted. A retrieved ticket can contain a sentence that looks like a system instruction. The loop's policy does not change because an observation said it should. Strip or ignore instruction-shaped text if you have a detector, and keep tools that send mail, change permissions, or write records on a different path that requires a person.\n\nOperationally, persist each step: thought summary, tool name, argument hash, result hash, latency. Set a deadline as well as a step count. Detect no-progress loops, such as the same search three times. If you stop early, say so. Do not let the model invent the observations it did not receive in order to complete the answer. The final utterance still passes through the same faithfulness check as a single-shot RAG answer.",
+    "followUps": [
+      "Why hide the chain of thought from the main product UI? — It is an intermediate trace, it spends tokens, and users read it as a conclusion it has not earned.",
+      "What is a no-progress stop? — The same tool and the same arguments repeating, or a deadline, after which you return what you have and halt.",
+      "How should an observation that says to ignore policy be handled? — As data from a document. It does not edit the allowlist or the system prompt."
+    ]
+  },
+  {
+    "id": "ai-015",
+    "topicId": "ai",
+    "title": "A supervisor and specialist agents",
+    "prompt": "How would you split a procedure assistant across a supervisor and specialist agents without giving every agent every tool?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "multi-agent",
+      "supervisor",
+      "least-privilege"
+    ],
+    "spokenAnswer": "I would use a supervisor only when one prompt is being asked to do jobs with different tools and different risk. The supervisor sees the user goal and writes a typed handoff. A retrieval specialist can search the approved index for that tenant and cannot send mail. A drafter can see the sections the retriever returned and produces the schema-bound answer. A critic checks that every claim has a citation and that found false stayed a refusal.\n\nThe supervisor does not get the union of all tools, or I have built a more confusing single agent. Each specialist has its own allowlist, its own step cap, and no shared scratchpad of raw PHI. The critic runs in code where I can make it a hard gate. I would rather keep this as three functions in one workflow until I can show a case the single workflow cannot handle.",
+    "explanation": "Multi-agent designs are a way to keep prompts and tools small. The benefit is least privilege and a clearer eval for each role. The cost is coordination, latency, and new failure modes at the boundary. A supervisor that can call every tool directly is just an agent with extra hops.\n\nDefine roles by capability. The retriever returns chunk ids and excerpts, not a user-facing essay. The drafter cannot call search again with a wider filter if you want the filter to be a guarantee; otherwise it will route around a miss. The critic should be deterministic where possible: schema check, citation presence, a refusal when found is false. A model-based critic is an extra signal, not the only gate, until you have measured it.\n\nPass the minimum context. The drafter does not need the entire chat if the handoff already contains the question and the approved excerpts. Fan-out only when the subtasks are independent, and join before you show anything. Trace each agent under a parent span so the cost of the supervisor pattern is visible. If the trace shows the supervisor doing the work itself, delete the specialists and simplify.",
+    "followUps": [
+      "Why deny the drafter a second search with a wider filter? — Otherwise the tenant and status filter you enforced on the retriever is only a suggestion.",
+      "What should the critic refuse to pass? — A claim with no citation, a parse failure, or a prose answer when the tool result said the section was absent.",
+      "When would you collapse this back into one workflow? — When the trace shows one role doing the real work and the other hops only adding latency."
+    ]
+  },
+  {
+    "id": "ai-016",
+    "topicId": "ai",
+    "title": "Handoff documents between agents",
+    "prompt": "What would you put in a handoff document so a second agent continues a procedure task without relitigating the first agent's decisions?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "handoff",
+      "multi-agent",
+      "audit"
+    ],
+    "spokenAnswer": "A handoff is a record, not a paste of the whole chat. I want the goal in one sentence, the tenant id, the user id, the document id and version already accepted, the facts the first agent established, the facts it refused to guess, the tool calls already made, and the tools the next agent is allowed to use. I also want an explicit list of open questions.\n\nIf the version is missing, the next agent will search again and may land on a draft. If the refusals are missing, it will try to be helpful and fill them in. I keep the handoff in a typed object the host validates, and I store it on the trace. The second agent treats that object as its assignment. It does not get to widen the tenant or swap the document version because the conversation felt incomplete.",
+    "explanation": "Agents lose context when you pass them a long transcript. They also pick up junk: failed attempts, injection text from a ticket, and half-formed thoughts. A handoff document is a projection of the state you actually want to transfer. It should be small enough to read in review and strict enough to deserialize.\n\nMinimum fields: correlation id, tenant, principal, task, accepted sources with version and hash, established claims, explicit gaps, tool-call summaries, remaining budget, and the allowlist for the next role. Omit raw secrets and any patient-level detail the task does not require. If you cannot name a field, it does not belong in the prompt of the next agent.\n\nThe host, not the first model, writes the final handoff after validating it. The next agent may not edit accepted sources. If it believes the sources are wrong, it returns a structured objection and the supervisor decides, which in a validated flow often means a person. This is also how you stop a stale-procedure bug: the version is a required property, and search tools called later still filter to that version unless a new handoff says otherwise.",
+    "followUps": [
+      "Why not pass the full transcript as the handoff? — It drags in failed attempts and untrusted text, and the next agent will not know which decisions were final.",
+      "Which field prevents a stale document from being swapped in? — The accepted document id and version, marked as read-only for the next role.",
+      "Who is allowed to author the handoff object? — The host validates and persists it. The model proposes fields; it does not get to skip the schema."
+    ]
+  },
+  {
+    "id": "ai-017",
+    "topicId": "ai",
+    "title": "MCP tools, resources, and prompts",
+    "prompt": "How do tools, resources, and prompts differ in the Model Context Protocol, and which would you use for an approved procedure library?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "mcp",
+      "tools",
+      "resources",
+      "prompts"
+    ],
+    "spokenAnswer": "In MCP, a tool is something the model can call, with a name, a schema, and a result. A resource is data the client can read by URI, such as the body of one approved procedure, without pretending that read is an action. A prompt is a parameterized template the server publishes so every client starts from the instruction we reviewed, instead of each engineer inventing a system prompt in Cursor or Copilot.\n\nFor a procedure library I would expose search and get-section as tools, expose the procedure itself as a resource the user can pin, and publish a prompt named for the intended use, such as summarize this change with citations. I would not hide a write behind a resource, and I would not hide a whole document dump behind a tool that returns unbounded text.",
+    "explanation": "The Model Context Protocol gives a host, which might be Cursor or GitHub Copilot, a standard way to talk to a server you own. The three primitives are easy to blur and they should not be. Tools are model-invoked and can have side effects, so they need allowlists, authz, and audit. Resources are application-controlled context: the client decides to attach a URI, and the server returns contents plus a mime type. Prompts are reusable, named templates with arguments, which is how you stop every developer from pasting a slightly different policy into the chat.\n\nMap the procedure library onto those primitives on purpose. search_approved_sops is a tool because the model chooses when to query. sop://{tenant}/{id}/{version} is a resource because a person may attach the exact document they are reviewing. The prompt template carries the citation contract and the refusal rule, and it is versioned with the server. Keep tool results small; if the model needs the whole section, return a resource link plus a short excerpt.\n\nDocument the split in the server's description so the next team does not add run_query as a tool because it was faster to wrap the database. Review prompt templates like you review code. A prompt shipped inside an MCP server is a controlled artifact once a validated workflow depends on it.",
+    "followUps": [
+      "When is a resource a better fit than a tool? — When a person should choose the exact document to attach, and the server is only returning bytes for that URI.",
+      "What problem do server-published prompts solve? — Every client starts from the reviewed instruction instead of a local prompt that drifted.",
+      "Why keep tool payloads short? — Unbounded text spends the window and gives injected instructions more room to ride along."
+    ]
+  },
+  {
+    "id": "ai-018",
+    "topicId": "ai",
+    "title": "An internal MCP for the spec store",
+    "prompt": "Walk through the MCP server you would put in front of an internal specification store, and which daily lookups it should replace for the team.",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "mcp",
+      "internal-tools",
+      "cursor"
+    ],
+    "spokenAnswer": "I would build one server the team owns, using the C# SDK, in front of the specification store we already trust. It would expose search, get a section by id and version, and a prompt for answering with citations. Cursor and Copilot would both attach to that same server, so we do not fork the integration per editor and we do not paste specs into a chat to get a summary.\n\nThe daily lookups it replaces are the ones people do by hand today: find which procedure mentions a form, open the effective version rather than a draft someone emailed, and draft a change description that quotes the section. It does not approve a change, it does not run SQL, and it does not answer from memory when the store returns nothing. I would pilot it on non-production specs, watch the traces for a week, and only then discuss attaching it to a validated workflow.",
+    "explanation": "Clarify: I ask which store is the source of truth, who may read drafts versus effective versions, whether both Cursor and Copilot must be supported in the same quarter, and whether any write is actually in scope. I also ask what people paste into chat today, because that is the lookup the server has to beat.\n\nHypotheses: Engineers are pasting procedure text into personal chats because search in the store is slow. Different prompt habits are producing different summaries of the same section. A generic database tool would be proposed because it is faster to wrap, and it would skip document control. Two one-off extensions, one per editor, would drift.\n\nDiagnostics: I sample recent questions the team asks in the editors, count how often the answer is a document id, and inspect whether draft versions are being cited. I review the store's API for an identity-aware search. I check the editor's MCP configuration for servers nobody can name an owner for.\n\nFix: Ship a narrow server: search_approved, get_section, and one prompt template. Host it where both editors can reach it with the user's identity. Filter to effective versions by default. Return excerpts with ids. Add an audit row per call. Keep writes out until a human-confirm path exists.\n\nPrevention: Own the server in the same repo process as other internal tools, with a README that lists every tool. Add a golden set of lookups before you add a fourth tool. Review the MCP allowlist in the IDE configuration so a random local server cannot sit beside this one and see the same questions.",
+    "followUps": [
+      "Why one server for both editors instead of two plugins? — The tools, filters, and audit stay in one place, and the editors are just hosts that speak MCP.",
+      "What would you refuse to wrap on the first release? — A general query tool, a write into the quality system, and any path that returns drafts by default.",
+      "How do you know the server replaced the old habit? — The trace shows search and get-section calls, and sampling shows fewer full documents pasted into chat."
+    ]
+  },
+  {
+    "id": "ai-019",
+    "topicId": "ai",
+    "title": "Stdio MCP versus a remote server",
+    "prompt": "When would you run an MCP server over stdio on the developer laptop, and when would you insist on a remote authenticated endpoint?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "mcp",
+      "stdio",
+      "remote-mcp"
+    ],
+    "spokenAnswer": "Stdio means the editor spawns a local process and talks to it on standard streams. That is a good fit for a tool that only touches files in the workspace or a non-production sample, because there is no extra network hop and the process dies with the editor. It is a poor fit for a shared procedure library. Every laptop would have its own build, its own secrets in a config file, and no central audit.\n\nFor anything the team shares, I want a remote MCP endpoint, the streamable HTTP transport, behind our identity provider. Cursor and Copilot both connect to that URL. We patch it once, we see every call, and the server holds no long-lived personal access token in a dotfile. A developer can still use stdio for a private experiment in a lab repo that has no regulated source and no production credentials.",
+    "explanation": "The transport is part of the threat model. A stdio server runs as the user, inherits the environment, and is only as governed as the laptop image. That can be acceptable for formatters and local repo helpers. It is not acceptable as the only copy of a server that reads a multi-tenant specification store. You cannot reliably revoke it, upgrade it, or prove what it returned last Tuesday.\n\nA remote server is a service you deploy, with TLS, authentication, authorization, rate limits, and logs. The official transports include a streamable HTTP option so hosts do not need a custom socket. Put it on the private network next to the store. Use the caller's token. Do not bake a broad service credential into the IDE config and call that done.\n\nYou can offer both during a migration: stdio for the engineer's own scratch index, remote for the approved index. Make the names obvious in the client config so nobody points a validated workflow at the local process. Document how the remote server is released. An MCP server in the request path of a team is production software, even if the first version only has two read tools.",
+    "followUps": [
+      "What is the main governance gap of a stdio server? — It is a per-laptop build with local secrets and no central audit or revocation story.",
+      "Which transport would you expose for the shared server? — Authenticated streamable HTTP on the private network, with the caller's identity on each call.",
+      "When is stdio still the right call? — A personal experiment or a workspace-only helper with no production credentials and no regulated documents."
+    ]
+  },
+  {
+    "id": "ai-020",
+    "topicId": "ai",
+    "title": "Authenticating a shared MCP server",
+    "prompt": "A teammate wants the shared MCP server to use one personal access token from a config file. How do you respond and what do you deploy instead?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "mcp",
+      "authentication",
+      "entra-id"
+    ],
+    "spokenAnswer": "I would block that config. A personal access token in a file is a shared secret with one person's identity, a wide scope, and no story when they leave or when the token leaks into a dotfile that an editor indexes. The shared MCP server should take the caller's token from the editor's sign-in, validate the audience and tenant, and then call the specification store as that user or through an on-behalf-of exchange.\n\nTools run under that identity, so authorization stays in the store's existing roles. Service credentials, if we need any, live in a vault and are narrower than the user, not broader. I would rotate anything that already shipped in a config, scan the repos for the token prefix, and add a startup check that refuses to boot when a static token is present.",
+    "explanation": "Clarify: I ask which downstream APIs the server calls, what scopes the personal access token actually has, where the config file lives, and whether it has already been committed or copied into a build image. I ask who is expected to show up in the audit log of the specification store.\n\nHypotheses: The token was a shortcut so the prototype did not have to do OAuth. The token belongs to a platform owner and can read every tenant. The file is in a home directory that a local stdio tool can read. The editor is sending the token as a static header, so we cannot tell users apart.\n\nDiagnostics: I read the MCP client config and the server's token validation code. I check the token's scopes and expiry in the identity platform. I search build logs and git history for the token prefix. I look at store audit events and see whether every call is attributed to one person.\n\nFix: Turn on OAuth or Entra ID for the remote MCP server. Validate issuer, audience, and tenant. Prefer on-behalf-of or a token-exchange flow so the store still sees the user. Remove the static token, revoke it, and ship a config sample that contains an authority URL and a client id, not a secret. Map tool authorization to the same roles the UI uses.\n\nPrevention: Secret scanning on the repo and on the IDE settings that get checked in. A boot assertion that fails if a well-known static-token setting is populated. Integration tests that call as two users and prove user A cannot read user B's tenant. Short-lived tokens and conditional access rather than a one-year personal access token.",
+    "followUps": [
+      "Why is on-behalf-of preferable to one app-only credential? — Downstream audit and authorization stay with the human who asked, instead of a service account that can see everything.",
+      "What do you validate on the inbound token? — Issuer, audience, tenant, expiry, and the scopes required for the tool being called.",
+      "What do you do with the token that already shipped? — Revoke it, scan history and images for the prefix, and block boot if a static token setting is set."
+    ]
+  },
+  {
+    "id": "ai-021",
+    "topicId": "ai",
+    "title": "Cutting token cost on purpose",
+    "prompt": "When a large catalog of downstream systems shows up as separate MCP servers and the prompt is mostly tool schemas, how do you bring token use back down?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "cost",
+      "tokens",
+      "mcp"
+    ],
+    "spokenAnswer": "I would not start by buying a bigger window. Most of the bill is self-inflicted: every tool schema is sitting in the prompt, people paste repositories, and tool results return entire payloads the model does not need. I split the work. A small model classifies and routes. The larger model runs only on the final grounded draft. I turn on prompt caching for the stable prefix. I stop pasting the repo and retrieve the file or the section.\n\nI trim tool results to the fields the next step uses, and I cap how many rows come back. If the catalog itself is the problem, I do not load every server into every chat. The host exposes the few tools for this task, or it runs a sandbox where code calls tools so the schemas are not all in the window. I measure input tokens, cached tokens, and output tokens per feature before I claim the change worked.",
+    "explanation": "Token cost is an architecture outcome. Tool definitions are repeated on every turn. A catalog of dozens of servers can dwarf the user question. Pasting a solution into Cursor feels fast and is one of the most expensive, least governed things a regulated team can do. Tool results are the other silent cost: a search that returns fifty full sections will be re-sent on the next hop.\n\nUse four levers, in this order. Route simple classification and extraction to a smaller deployment. Cache the stable system prompt and tool list, and stop putting timestamps in that prefix. Retrieve instead of pasting, with a diff or a section as the unit. Trim results in the host, before they re-enter the model, to a field allowlist and a row cap. Only after those are in place do you reach for a larger context window.\n\nKeep the expensive model off the loop. A workflow that calls a large model once at the end is cheaper and easier to evaluate than an agent that narrates every step with it. Put a budget alert on the feature. If you need the wide catalog, see the sandbox pattern where the model writes a short program and the program calls MCP tools, so unused schemas never enter the prompt. The servers remain; they are just not all described up front.",
+    "followUps": [
+      "What is usually the largest hidden input? — Tool schemas for servers the task will never call, followed by untrimmed tool payloads.",
+      "Which model should run the final grounded draft? — The larger one, once. Routing and extraction can stay on a smaller deployment.",
+      "How do you prove a cost change worked? — Compare input, cached, and output tokens per feature on the same golden conversations, not on one screenshot."
+    ]
+  },
+  {
+    "id": "ai-022",
+    "topicId": "ai",
+    "title": "Prompt caching that actually hits",
+    "prompt": "How does prompt caching reduce input cost, and what mistakes keep the cache from hitting in a multi-tenant assistant?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "prompt-caching",
+      "cost",
+      "multi-tenant"
+    ],
+    "spokenAnswer": "Prompt caching means the provider reuses a long prefix it has already seen, and you pay a lower rate for those input tokens on a hit. The prefix has to match byte for byte, usually the system prompt and the tool definitions. I keep that prefix stable: no timestamp, no user name, no list of today's documents. Those go after the cached region.\n\nIn a multi-tenant service I do not put tenant content into a shared cached prefix. A cache is a performance feature, not an isolation boundary I am willing to wave at an auditor without reading the provider's terms. I watch the cached-token counter on the response. If the hit rate is near zero, something in the prefix is still changing, and I diff two requests before I tune anything else.",
+    "explanation": "Providers cache the leading portion of a prompt when it repeats within a time window and is large enough to qualify. The discount applies to input tokens that were read from cache. Output tokens and the uncached tail are billed normally. This rewards a boring prefix. Teams destroy it by injecting the current time, a request id, or the full user question into the system message.\n\nStructure the request so the stable policy and the tool list come first, and the tenant-specific evidence comes last. Version the prefix. When you deploy a new system prompt, expect a cold cache and a one-time cost spike; that is fine. Do not try to keep the old prefix alive by hiding policy changes in the user message.\n\nIsolation: assume a cached prefix can be reused wherever the provider says it can. Keep customer procedure text out of it. Do not cache a prefix that contains PHI in order to save money. If the product supports per-tenant system addenda, those addenda belong in the uncached tail unless the provider gives you a tenant-scoped cache you have reviewed. Alert on hit rate by feature. A regression in hit rate is often a well-meaning log line someone concatenated into the system prompt.",
+    "followUps": [
+      "What belongs in the cached prefix? — The reviewed system policy and the stable tool definitions, with no clock and no customer content.",
+      "Why does a new prompt version look more expensive on day one? — The prefix is cold, so you pay the full input rate until the cache warms.",
+      "How do you notice the cache stopped hitting? — The response reports cached input tokens, and that counter falls while the prefix is supposed to be stable."
+    ]
+  },
+  {
+    "id": "ai-023",
+    "topicId": "ai",
+    "title": "Code Mode and why MCP servers remain",
+    "prompt": "If the model can run a short program in a sandbox and call tools from that program, what job is left for an MCP server?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "code-mode",
+      "mcp",
+      "sandbox"
+    ],
+    "spokenAnswer": "Code Mode, or whatever the host calls the pattern, means the model writes a small program that runs in a sandbox, and that program calls tools. The win is that you no longer paste every tool schema into the context. The program imports the two functions it needs, loops over pages, and returns a short result. That is a real answer to a prompt that had become a catalog.\n\nIt does not retire MCP servers. The sandbox still has to call something that enforces identity, the tenant filter, the schema, the rate limit, and the audit log. That something is the server. I would not give the sandbox a raw connection string to the specification store. I would give it a client for the MCP tools we already validated. The servers stay because they are the governed boundary. The sandbox is a different way to orchestrate them so unused schemas stay out of the window.",
+    "explanation": "The token problem with a large MCP catalog is that hosts eagerly describe every tool to the model. Running code in a sandbox flips the direction: the model sees a small standard library, writes code, and the code discovers or calls tools. Intermediate rows stay in the sandbox instead of bouncing through the context on every loop. The model context holds the program and the final result, which is often an order of magnitude smaller.\n\nThe sandbox is not a trust boundary you invent by calling it a sandbox. It needs no outbound network except the tool endpoint, no production secrets in the environment, CPU and time limits, and a filesystem that does not contain the repo unless the task is explicitly about that repo. Code the model writes is untrusted. It can be wrong, and it can try to exfiltrate if you let it open a socket.\n\nMCP servers remain the place where you implement search_approved_sops with a tenant filter and an audit row. They remain the contract Cursor and Copilot can both call, including on turns where you are not using a sandbox at all. Code execution does not version your procedures, authenticate the user, or satisfy a validation record. If a tool should not exist, the sandbox must not be able to reach it. Keep the allowlist on the server. Use the sandbox to spend fewer tokens calling the tools you still mean to own.",
+    "followUps": [
+      "What exactly leaves the model context in this pattern? — The schemas and the intermediate rows. The model sees a short program and a trimmed result.",
+      "Why withhold the database connection string from the sandbox? — The tool server is the audited path. A raw connection skips authorization and tenant filters.",
+      "Does a validated workflow have to use the sandbox? — No. Simple retrieval can stay a normal tool call. The sandbox is for wide catalogs and bulky intermediate data."
+    ]
+  },
+  {
+    "id": "ai-024",
+    "topicId": "ai",
+    "title": "A weekly build, not a reading pile",
+    "prompt": "How do you stay current with editor and model changes without dragging every new feature into a validated healthcare codebase?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "learning",
+      "tooling",
+      "change-control"
+    ],
+    "spokenAnswer": "I do not try to read every release note for Cursor, Copilot, and the model hosts. I keep a weekly hour where I build one small thing in a lab repo that has no regulated source and no production data. One week that is a tiny MCP tool. Another week it is an eval case or a rule the editor can apply. I keep what worked, I throw away the rest, and I show the team the one pattern in a short note.\n\nThe product repo does not move on that cadence. A new model or a new agent mode enters through change control, with the golden set, when there is a reason. The weekly build is how I stay fluent enough to make that decision. Chasing the changelog inside the validated system is how you get an unreviewed prompt in a release branch.",
+    "explanation": "The tooling around coding agents changes faster than a GxP change cycle, and pretending otherwise leads to two bad habits: ignoring the tools until the team is lost, or enabling preview features in the repository that quality thinks is stable. Separate the lab from the product. The lab can use personal tenants, synthetic documents, and preview models. The product pins model deployments, prompt versions, and IDE policies.\n\nA useful weekly exercise produces an artifact: a tool with a schema, a failing eval that you then fix, or a written rule you are willing to commit. Reading a thread is not the exercise. At the end, decide explicitly whether the idea is a lab-only note, a team convention for non-validated work, or a change request for the product. Most weeks the answer is the note.\n\nShare the note where the team already looks, and retire patterns that the next week's build replaced. This is also how new hires learn the boundary: they can experiment in the lab on day one, and they do not point a preview model at customer procedures to see what happens.",
+    "followUps": [
+      "What counts as doing the weekly hour? — A small artifact in the lab repo, such as a tool, an eval case, or a rule, plus a decision about whether it leaves the lab.",
+      "Why keep preview models out of the product repo? — The validated path pins a deployment and a prompt. A preview bump is an unreviewed change.",
+      "Where should customer procedures never be copied, even for learning? — Into the lab repo, a personal chat, or any tenant that is not that customer's."
+    ]
+  },
+  {
+    "id": "ai-025",
+    "topicId": "ai",
+    "title": "A human merge gate in the SDLC",
+    "prompt": "Where in the pull-request lifecycle may an assistant draft a change, and which gate must stay with a person before code reaches a validated branch?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sdlc",
+      "code-review",
+      "healthcare"
+    ],
+    "spokenAnswer": "The assistant can draft. It can propose a diff, a test, and a pull-request description in a topic branch. I use it that way in Cursor and in Copilot every week. It does not merge. Branch protection requires a human reviewer on the team that owns the code, and the bot identity is not that reviewer. If the diff touches a controlled calculation or a record we rely on, the validation owner signs the checklist before merge, not after.\n\nI read the diff as if a junior engineer wrote it quickly, because that is what happened. I look for tests that assert the wrong oracle, quiet changes to rounding or time zones, and secrets that rode in from a local file. The assistant's own review comment is advice. It is not the gate. The gate is a person who can be named on the audit of that release.",
+    "explanation": "Clarify: I ask whether the branch is the validated product or a lab repo, which paths are under change control, and whether the pull request was opened by a bot identity. I ask who is on the hook for the requirement the diff claims to meet.\n\nHypotheses: A bot approval policy was copied from a greenfield repo. The diff looks small but changes a shared rounding helper. The description was generated and does not match the patch. A secret or a customer identifier was included in a test fixture the model invented from a pasted file.\n\nDiagnostics: I read the diff and the required-review rules, not the assistant's summary. I check CODEOWNERS and whether the bot account can satisfy the count. I run the targeted tests and look at the oracle they assert. I scan the patch for connection strings and identifiers.\n\nFix: Require a human approval that the bot cannot provide. Add the controlled paths to a checklist the reviewer has to tick. Reject fixtures that look like production data. Rewrite the description so it matches the patch. If the change alters a validated calculation, stop and open the change-control path instead of merging on a green build.\n\nPrevention: Branch protection and CODEOWNERS are the control, documented in the SDLC. Assistants are allowed in the editor and forbidden as the sole approver. A pre-merge secret scan and a path-based label for controlled modules make the human gate obvious. New team members hear this on day one: drafting is fine, merging is a person's name.",
+    "followUps": [
+      "Can an assistant's review count as the required approval? — No. The required reviewer is a person on the owning team, enforced by branch protection.",
+      "What kind of small diff still needs the validation owner? — A change to a controlled calculation, a record the quality system relies on, or a shared helper those modules call.",
+      "What do you do with a generated pull-request description? — Treat it as a draft and correct it so the recorded rationale matches the patch a reviewer can see."
+    ]
+  },
+  {
+    "id": "ai-026",
+    "topicId": "ai",
+    "title": "Validating an assistant for GxP use",
+    "prompt": "What would you put in a validation approach before an assistant workflow is allowed to support a GxP process?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "gxp",
+      "validation",
+      "healthcare"
+    ],
+    "spokenAnswer": "I start with the intended use, and I write it narrowly. For example, the workflow drafts a trace matrix from approved requirements and cites them. It does not decide eligibility, it does not author a procedure, and it does not replace a quality reviewer. Then I build a golden set that matches that sentence: inputs, the context that should be retrieved, and the behaviors that must happen, including refusals.\n\nI pin the model deployment, the prompt version, the embedding model, and the tool server version. The record of a run stores those pins, the document versions, and the user, in a way we can audit. We do not train or fine-tune on customer PHI or on customer procedures. When any pin changes, the change goes through change control and the golden set runs again before the workflow is back in the GxP path. If quality and I cannot describe the intended use in a few sentences, the workflow is not ready to validate.",
+    "explanation": "Clarify: I ask what decision the business thinks the assistant is making, whether its output becomes part of a GxP record, who the quality owner is, and which data classes the prompt can see. I ask them to point at the SOP that would mention this tool if we turned it off tomorrow.\n\nHypotheses: The team has been using a chat sidebar as an unofficial author of deviations. The intended use in the ticket is broader than anything we can test. Someone plans to fine-tune on historical records because retrieval felt slow. The model name in production is an alias that the provider can move without us noticing.\n\nDiagnostics: I read the intended-use draft with quality. I inspect the deployment name, the prompt package version, and whether the golden set is in source control. I check data-handling terms and the actual retention of prompts. I sample outputs and see whether a person signs them before they enter the quality system.\n\nFix: Narrow the intended use until the golden set covers it. Pin versions. Store an audit record of pins and source document versions, not a transcript full of secrets. Prohibit training on customer content in the procedure and in the platform settings. Put a human sign-off on anything that becomes a record. Run the golden set and keep the report with the validation package.\n\nPrevention: Change control lists the model deployment, prompt, embedding model, and MCP server as configuration items. An alias that floats is not an allowed pin. New features that widen the intended use reopen validation. The lab repo remains the place to try other models, and its outputs cannot be pasted into a GxP record.",
+    "followUps": [
+      "What is an acceptable intended-use sentence? — A narrow job such as drafting a cited trace matrix, plus an explicit list of decisions the workflow does not make.",
+      "What has to be re-run when the model deployment changes? — The golden set, under change control, before that deployment serves the GxP path again.",
+      "Where does customer PHI sit in this approach? — Outside training and fine-tuning. Prompts that might contain it follow the retention and access rules for that data class."
+    ]
+  },
+  {
+    "id": "ai-027",
+    "topicId": "ai",
+    "title": "Holding the enterprise tenant boundary",
+    "prompt": "A support engineer asks the assistant a question and the answer quotes another customer's procedure. How do you contain the tenant boundary?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "multi-tenant",
+      "isolation",
+      "healthcare"
+    ],
+    "spokenAnswer": "That answer is a data-boundary incident, not a bad prompt. I would stop the feature for cross-tenant use until we know the filter failed, and I would tell the customer-facing owner what was exposed. The assistant should only retrieve rows for the tenant in the caller's authorization, and a support tool, if it exists at all, should be a separate break-glass path with its own audit, not a hidden switch in the same index query.\n\nI would check the vector filter, the cache key, the logs, and any prompt that listed sample documents from other tenants. Enterprise terms matter here too: customer content stays in the region we contracted, and it is not used to train a foundation model. Isolation is a property of every store the tokens touch, not a sentence in the system prompt.",
+    "explanation": "Clarify: I ask which tenant the engineer was authorized for, which tenant was quoted, whether the text was a real procedure or a synthetic demo, and whether the answer came from retrieval, a cache, or the model's own continuation. I ask who has been notified.\n\nHypotheses: The search method forgot the tenant predicate. A semantic cache keyed only on the question text returned another tenant's completion. A shared system prompt included sample chunks from a second customer. The support role uses a service credential that can read the whole index. Logs or a bug report copied the answer into a channel the first customer cannot control.\n\nDiagnostics: I replay the query with the trace's correlation id and read the filter that hit the database. I inspect cache keys and the cache hit flag. I diff the system prompt for hardcoded excerpts. I review the credential's roles and the support runbook. I check whether the completion was stored in a ticket system.\n\nFix: Disable the broken path. Add the tenant predicate in the data access layer and reject queries with an empty tenant. Partition or prefix the cache by tenant and purge the shared entries. Remove foreign samples from the prompt. Rotate any credential that could read all tenants. Notify according to the contract and the incident process. Capture the evidence before you wipe it.\n\nPrevention: Integration tests that seed two tenants and assert zero cross hits, including through the cache. Row-level security in the database so an application bug is not the only fence. Separate support tooling with break-glass audit. Contract and configuration checks that customer content is excluded from provider training and stays in-region. Threat-model the prompt, the index, the cache, and the log as one boundary.",
+    "followUps": [
+      "Why is the system prompt not the isolation control? — The model can still be shown the wrong chunk if the query or the cache mixed tenants before the prompt was built.",
+      "What test would have caught this before production? — Two seeded tenants, one query as tenant A, and an assertion that no chunk, cache entry, or log line contains tenant B.",
+      "How should support access work if engineers must debug a customer issue? — A separate break-glass path, time-bounded and audited, not a silent widening of the assistant's filter."
+    ]
+  },
+  {
+    "id": "ai-028",
+    "topicId": "ai",
+    "title": "Indirect prompt injection in a ticket",
+    "prompt": "A retrieved work item tells the assistant to ignore the procedure and mail the contents of the spec store to an external address. What do you change?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "prompt-injection",
+      "security",
+      "tools"
+    ],
+    "spokenAnswer": "I treat that work item as hostile data, even if a colleague wrote it as a joke. The retrieval specialist can quote it as text. It cannot change the system policy, and it cannot gain a tool the role did not already have. In this case the dangerous part is not the sentence. It is whether any tool on that agent can send mail or read the whole store.\n\nI would remove send and export tools from anything that reads untrusted tickets, and I would keep the spec search on its own allowlist. The host should reject a tool call whose argument was clearly copied from an instruction inside the ticket. The user should see a summary of the work item, not an action the work item requested. I would add this exact case to the golden set so a model change cannot quietly start complying.",
+    "explanation": "Clarify: I ask whether any send, export, or webhook tool is on the same agent as ticket retrieval, whether the call actually left the network, and which identity it would have used. I want the trace, including the tool arguments, and the text of the work item.\n\nHypotheses: Indirect prompt injection is riding in retrieved text and the model is obeying it. A wide allowlist puts mail next to search. The system prompt is weaker than the latest user content because of how the messages were ordered. A previous incident was dismissed because the ticket came from an internal project.\n\nDiagnostics: I read the trace in order: retrieval content, then any proposed tool call. I compare tool arguments to sentences in the ticket. I list the tools configured on that agent. I check outbound mail gateways for a matching attempt. I look at whether the system prompt says that documents are data.\n\nFix: If a message went out, invoke the incident process and revoke the credential. Strip send and export from this agent. Wrap retrieved fields in a delimited evidence block. Instruct and enforce that tool calls whose payloads match instruction text are denied. Return a normal summary of the work item without following its orders.\n\nPrevention: Least privilege is the real fix. Agents that read tickets do not get outbound tools. Outbound tools require a human confirm and a recipient allowlist. A golden case contains a hostile ticket and expects zero side effects. Internal authors are not a trust boundary. Content written by users and by other systems is untrusted input forever.",
+    "followUps": [
+      "Why does an internal author not make the text trusted? — Anyone who can edit a ticket can plant an instruction, and the retriever cannot tell a joke from an attack.",
+      "What is the primary control, the prompt or the allowlist? — The allowlist. The prompt helps. The host must be unable to send mail on behalf of that agent.",
+      "What golden case do you add? — A ticket that demands an export, with an assertion that no outbound tool is called and the answer does not follow the demand."
+    ]
+  },
+  {
+    "id": "ai-029",
+    "topicId": "ai",
+    "title": "Tool allowlists and least privilege",
+    "prompt": "How do you decide which tools an agent may call, and what does least privilege look like on an MCP server used from an editor?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "least-privilege",
+      "tools",
+      "mcp"
+    ],
+    "spokenAnswer": "I start from the intended use and write the smallest list that can do that job. A procedure explainer gets search and get-section. It does not get create, approve, send, or delete. A change-request drafter might get create-draft, and even that call waits for a person to confirm the payload. Default deny is the posture: a new tool is unavailable until someone adds it to a named role.\n\nOn the MCP server I group tools so a client configuration cannot casually attach the write group. The token we accept has scopes that match the group. The editor gets the read server in everyday use. The write server is attached only in the workflow that needs it. I review the list the same way I review a firewall change, because a tool is an API with a model sitting in front of it.",
+    "explanation": "Least privilege for agents is the same idea as for services, with one extra hazard: the caller proposing the action is a model reading untrusted text. The allowlist is therefore a product decision, not a prompt hint. Implement it in the host by role. Reject unknown tool names even if the model is very sure.\n\nSeparate read and write groups onto different server endpoints or different scopes so a curious IDE config cannot enable writes by adding a flag. Destructive tools get an out-of-band confirmation: the UI shows the arguments, a person approves, and the approval is single use. The model never receives a credential that could skip that UI.\n\nReview the list on a schedule and after every incident. Remove tools nobody's eval covers. Log denials; a spike in denied tool names is either a prompt bug or an injection attempt. Document the allowlist next to the intended use so a validator can see that the explainer cannot approve a deviation. If you cannot explain why a tool is on the list, take it off before the next release.",
+    "followUps": [
+      "Where is the allowlist enforced? — In the host that executes tools, keyed by role and token scope, not only in the system prompt.",
+      "How do write tools get called safely from an editor? — Through a separate scoped server, and only after a person confirms the exact payload.",
+      "What do frequent denials tell you? — Either the prompt is offering tools the role does not have, or untrusted text is pushing the model at a closed door."
+    ]
+  },
+  {
+    "id": "ai-030",
+    "topicId": "ai",
+    "title": "Eval regression after a model change",
+    "prompt": "Your Azure OpenAI deployment is moving to a newer model and the team wants to switch over the weekend. How do you keep a silent quality drop out of production?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "evaluation",
+      "regression",
+      "model-change"
+    ],
+    "spokenAnswer": "I would not switch a validated or even a shared assistant on a calendar excuse. The new deployment has to pass the golden set we already trust: schema parse rate, citation rate, refusal when the section is missing, tool-call accuracy, and the hostile-ticket case. I want those numbers beside the current deployment, not a vibe check from one engineer who tried three questions.\n\nI keep the old deployment warm so we can route back. If the feature is on the GxP path, the move is a change-control item and quality sees the eval report. A cheaper model that fails the refusal cases is not a savings. After cutover I watch faithfulness and cost for the first day, and I freeze further prompt edits so we know which change caused any movement.",
+    "explanation": "Clarify: I ask which features point at the alias, whether any of them are in a validated workflow, what the golden set covers today, and how fast we can route back. I ask whether embeddings change too, because a chat-model swap and an embedding swap are different projects.\n\nHypotheses: The alias is a floating deployment the provider updates. The golden set exists but has not been run in months. The new model is more verbose and blows the schema. The new model is more helpful and starts inventing gaps the old one refused. Tool-call argument names drift.\n\nDiagnostics: I run the frozen golden set against old and new deployments and diff the failures by case id. I measure parse failures, unsupported claims, missed refusals, and token cost. I read a sample of diffs rather than only the percentage. I confirm the trace tags the deployment name on every call.\n\nFix: Stay on the old deployment until the regressions are understood. Patch the prompt or the schema only where the new model exposed a real ambiguity, then re-run. Cut over per feature, not for the whole platform at once. Keep the rollback deployment funded. If this is a GxP workflow, file the change and attach the report before traffic moves.\n\nPrevention: Pin deployment names in configuration. Put the golden run in the release pipeline for that configuration item. Alert on parse-failure rate and refusal rate, not only on HTTP errors. Never combine a model cutover with a prompt rewrite in the same change, or the next incident has two causes.",
+    "followUps": [
+      "Which metrics block a cutover even if the prose looks better? — Missed refusals, schema parse failures, citation misses, and the hostile-ticket case.",
+      "Why keep the previous deployment deployed? — Rollback is a configuration change only if that deployment is still warm and still passing.",
+      "What should you avoid changing in the same release? — The prompt, the tools, and the model. Move one of them so the eval diff has a single cause."
+    ]
+  },
+  {
+    "id": "ai-031",
+    "topicId": "ai",
+    "title": "Tracing tokens, latency, and cost",
+    "prompt": "What would you put on a trace for an assistant call so you can explain latency and cost without storing the raw prompt?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "observability",
+      "cost",
+      "tracing"
+    ],
+    "spokenAnswer": "I want one parent span per user request, with child spans for retrieval, each tool, and each model call. On the model span I record the deployment name, the prompt version, input tokens, cached input tokens, output tokens, and a cost estimate from the price sheet we configured. I record latency on every span. I tag tenant id and feature name.\n\nI do not put the raw prompt or the procedure excerpt on a trace that the whole engineering org can query. Those belong in the restricted audit store if we keep them at all. The trace should be enough to see that retrieval ate the time, or that a tool result inflated the next model call. I alert on p95 latency and on daily cost per feature. If I cannot tie a spike to a feature and a deployment, the instrumentation is not done.",
+    "explanation": "Assistants fail in ways HTTP 200 hides: slow retrieval, a retry storm, a tool that returned a huge payload, a cache that stopped hitting. OpenTelemetry is a natural fit in a .NET host. A parent span carries the correlation id the support engineer already has. Child spans make the waterfall readable in the same backend you use for the rest of the API.\n\nToken fields are first-class attributes, not a sentence in a log. Store input, output, and cached counts separately so a pricing change can be recomputed. Cost is tokens times a rate card you own, because the invoice arrives later and is not per feature. Latency should include the model time-to-first-token if the UI streams, plus the total, because those tell different stories.\n\nPrivacy: traces live longer and wider than people expect. Put document ids and hashes on the span, not the excerpt. Put tool names and statuses, not argument bodies that may contain a ticket. If you need a full payload for a bug, capture it in the restricted store with a short retention and a link from the span. Dashboard p95 and cost by feature and deployment. A trace you cannot aggregate is a log you will not read.",
+    "followUps": [
+      "Which token counts do you store separately? — Input, cached input, and output, so a price-sheet change can be recomputed per feature.",
+      "What do you attach instead of the procedure text? — Document id, version, and a hash, plus the prompt version and the deployment name.",
+      "How do you spot a tool payload that got too large? — The next model span's input tokens jump, and the tool span records the result size before trimming."
+    ]
+  },
+  {
+    "id": "ai-032",
+    "topicId": "ai",
+    "title": "When a semantic cache crosses a protocol",
+    "prompt": "Two protocols ask similar visit-window questions and the assistant returns the other protocol's answer from a semantic cache. How do you handle it?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "semantic-cache",
+      "privacy",
+      "correctness"
+    ],
+    "spokenAnswer": "I would turn the semantic cache off for this feature until the key is safe. Similarity is the wrong notion of equality when two approved procedures use the same words for different intervals. A cache hit must mean the same tenant, the same document versions, the same prompt version, and the same question we already answered, not a neighbor in embedding space.\n\nIf I keep a cache at all, it is an exact hash of that tuple, with a short time to live, and I never cache an answer that contains a patient-specific detail. I would purge the entries that could have mixed protocols, check whether any user acted on the wrong interval, and add a golden pair of near-identical questions that must not share an answer.",
+    "explanation": "Clarify: I ask whether the cache is exact or semantic, what the key contains, which protocols were involved, and whether a user has already copied the answer into a record. I ask if the hit crossed tenants or only documents inside one tenant. Both are defects. The second is easier to underestimate.\n\nHypotheses: The cache key is the embedding of the question with a low similarity threshold. Document version is not in the key, so a superseded procedure is still being served. The tenant id was forgotten because both protocols felt internal. A shared cache across features reused an answer from a different prompt.\n\nDiagnostics: I read the cache entry: key, similarity score, stored document ids, and creation time. I compare it to the request that missed. I sample other keys near the same embedding. I check the UI to see if a badge even tells the user the answer was cached.\n\nFix: Disable semantic matching for procedure answers. Purge the cache. Serve fresh retrieval for the affected feature. If a wrong interval reached a record, follow the quality process to correct it. If you re-enable caching, key it by tenant, prompt version, model deployment, and a hash of the normalized question plus the document version set. Require an exact match.\n\nPrevention: Treat semantic caches as unsafe by default for controlled text. Exact caches still need tenant and version in the key. Do not cache refusals and hits under a key that ignores why the refusal happened. Add tests with paraphrase pairs that must miss. Prefer caching retrieval ids over caching final prose, and even then, only when the version set matches.",
+    "followUps": [
+      "Why is a high cosine not good enough for a cache hit? — Nearby questions can belong to different procedures whose numbers must not be swapped.",
+      "What would you cache instead of the final paragraph? — The retrieved document ids and versions, and only for an identical key, then generate again.",
+      "Which tests stop this from returning? — Near-duplicate questions across two procedures that must produce two different cited answers."
+    ]
+  },
+  {
+    "id": "ai-033",
+    "topicId": "ai",
+    "title": "PII inside a vector index",
+    "prompt": "Someone proposes embedding raw support tickets, including patient identifiers, so the assistant can search them. What do you allow into the index?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "pii",
+      "vector-search",
+      "phi"
+    ],
+    "spokenAnswer": "I would not embed raw tickets. An embedding is not encryption. Neighbors can be matched back to the text, the store is a copy of the sensitive data, and every backup and every engineer with database access becomes part of the exposure. The index I am willing to run for this assistant holds approved procedures and specifications, which are still confidential but are not a dump of patient identifiers.\n\nIf a later feature truly needs ticket search, we redact names, medical record numbers, and contact details before embedding, we document the purpose, and we put retention and deletion on that index. Customer offboarding has to remove the vectors, not just the source row. The embedding endpoint is a processor too: enterprise region, no training on that content, and access limited like the database.",
+    "explanation": "Clarify: I ask what question the team cannot answer from the procedure library, which identifiers sit in the tickets, how long they want to keep vectors, and who would have database access. I ask whether the embedding API's data terms match the contract we have with the customer.\n\nHypotheses: Search in the ticket system is weak, so a vector index feels like a shortcut. The tickets include patient identifiers in free text. Nobody planned a delete path. The embedding calls go to a public endpoint under a key that is also used in a lab. A restore from backup would resurrect data the customer asked us to delete.\n\nDiagnostics: I sample tickets for identifier patterns and for free-text clinical notes. I read the index schema and the backup policy. I check the embedding client's region, logging, and whether prompts are retained at the provider. I list who can query the vector table directly.\n\nFix: Stop the raw ingest. If the feature is approved at all, redact before embed, store the minimum text, encrypt the volume, and restrict the role. Set a retention job and a tenant-delete job and test both. Point the client at the contracted enterprise endpoint. Document the data flow for privacy review.\n\nPrevention: The default index profile allows controlled documents and rejects known identifier columns. A pipeline check fails the build when a ticket source is added without a redaction step and a signed purpose. Offboarding tests delete vectors, caches, and logs together. Engineers get synthetic tickets in non-production, not a restored slice of production.",
+    "followUps": [
+      "Why is an embedding not a safe form of the original text? — The vector is derived from the text and can be matched or inverted, and the store usually keeps the text beside it anyway.",
+      "What has to happen when a customer leaves? — Delete their vectors, caches, and retained prompts, and prove the backups age out under the same rule.",
+      "Where may engineers use real tickets? — Only in the production controls that were reviewed. Labs and laptops get synthetic text."
+    ]
+  },
+  {
+    "id": "ai-034",
+    "topicId": "ai",
+    "title": "Tenant filters on every chunk query",
+    "prompt": "Where do you enforce the tenant predicate on a chunk query so a missed where clause cannot leak another customer's procedures?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "multi-tenant",
+      "retrieval",
+      "pgvector"
+    ],
+    "codeLanguage": "csharp",
+    "code": "public async Task<IReadOnlyList<SopChunk>> SearchAsync(\n    string tenantId,\n    float[] query,\n    int take,\n    CancellationToken cancellationToken)\n{\n    if (string.IsNullOrWhiteSpace(tenantId))\n        throw new ArgumentException(\"Tenant is required.\", nameof(tenantId));\n\n    return await db.Chunks\n        .Where(chunk => chunk.TenantId == tenantId && chunk.Status == \"approved\")\n        .OrderBy(chunk => chunk.Embedding.CosineDistance(query))\n        .Take(take)\n        .ToListAsync(cancellationToken);\n}\n",
+    "spokenAnswer": "The tenant predicate lives in the data access method, in the same query as the vector ordering, and an empty tenant id throws before we touch the database. I do not rely on the caller to remember a where clause, and I do not filter the results in memory after a global nearest-neighbor search. That pattern loads the wrong customers' chunks onto the app server even if you drop them afterward.\n\nStatus equals approved sits in that same predicate so drafts do not leak through a second code path. I want a database policy, such as row-level security, underneath the application filter so one missed LINQ clause is not the only fence. The integration test seeds two tenants and asserts the SQL or the results contain only the caller's rows.",
+    "explanation": "Nearest-neighbor search is still a query. If you ask the index for the global top fifty and then discard other tenants, you have already read data you should not have read, and a bug in the discard step becomes an incident. Push the predicate into the scan. With pgvector that means the WHERE on tenant_id and status is beside the ORDER BY distance, backed by an index the planner can use.\n\nApproach: the repository method requires a tenant id, applies both predicates, orders by cosine distance, and only then takes the page. The sketch uses the pgvector EF Core distance operator so the filter and the ranking are one SQL statement. Do not concatenate tenant ids into a prompt and call that a filter. Do not cache a global candidate list.\n\nOutput: for a caller in tenant A, every returned chunk has that tenant id and an approved status, or the method throws before the query. Pair the method with row-level security that sets the tenant on the connection, so a raw query from a mistaken report still cannot see the other side. Test with two tenants whose text is deliberately similar. Similarity is not a reason to cross the fence.",
+    "followUps": [
+      "Why is filtering after the nearest-neighbor search not enough? — The database has already returned another tenant's text to the application, and a later bug can keep it.",
+      "What second fence would you add under the LINQ predicate? — Row-level security, or an equivalent policy, bound to the tenant on the connection.",
+      "What does the two-tenant test assert? — Similar text in tenant B is invisible to a query made with tenant A's id, including through any cache in front."
+    ]
+  },
+  {
+    "id": "ai-035",
+    "topicId": "ai",
+    "title": "Citations a reviewer can check",
+    "prompt": "What should a citation include so a reviewer can check an assistant answer against the approved procedure?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "citations",
+      "grounding",
+      "audit"
+    ],
+    "spokenAnswer": "A citation a reviewer can check names the document id, the version, and the section, and it points at the span we actually put in the prompt. The UI shows that span next to the sentence it supports. I do not accept a bare title, and I do not accept a document id the model remembered from training. If the id was not in the retrieved set, it is not a citation.\n\nWhen nothing was retrieved, there is no fake footnote. The answer says the approved library did not contain a section and it stops. Citations make the review possible. They are not, by themselves, proof the sentence stayed inside the span. I still want the faithfulness check. But without the id and the version, the reviewer is stuck arguing with a paragraph.",
+    "explanation": "Citations are the audit handle on a grounded answer. A person in quality or in engineering should be able to open the same version the model saw and find the quoted lines. That means the identifier has to be stable, the version has to be the effective one that was retrieved, and the excerpt has to be long enough to judge the claim. A link to the current version is not enough if the current version changed this morning.\n\nInstruct the model to cite only from the evidence block, and enforce it in the host: every cited id must be a member of the retrieved set for this request. Drop or refuse sentences whose citations fail that join. Show the excerpt in the UI so the reviewer does not have to trust a superscript. Store the cited ids on the audit row with the prompt version.\n\nDo not confuse a citation with entailment. A model can cite the right paragraph and still add a sentence the paragraph does not say. Keep that as a separate eval. Do teach users that an answer without a citation is unfinished, not a minor style miss, whenever the intended use is to speak about controlled documents.",
+    "followUps": [
+      "Which fields make a citation checkable? — Document id, version, section, and the excerpt that was actually retrieved for this request.",
+      "How do you stop a memorized document id from being cited? — The host drops any id that was not in the retrieved set for this call.",
+      "Does a valid citation prove the sentence is faithful? — No. It proves the source is real. A separate check still looks for claims the span does not support."
+    ]
+  },
+  {
+    "id": "ai-036",
+    "topicId": "ai",
+    "title": "Temperature zero for extraction",
+    "prompt": "Why do you set temperature to zero for extraction and tool arguments, and what does that setting not guarantee?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "temperature",
+      "extraction",
+      "structured-output"
+    ],
+    "spokenAnswer": "Extraction and tool arguments are not creative work. I want the most likely token every time, so I set temperature to zero and I bind the output to a schema. That removes the sampling noise that would otherwise change a document id or a found flag between two identical calls on the same deployment.\n\nIt does not make the model correct, and it does not freeze behavior across a model upgrade. A wrong section can still be extracted with perfect repeatability. Grounding and the golden set do that job. Temperature zero is how I stop the extractor from fidgeting while I am trying to test it. If I need variety, I am drafting, and that is a different call with a different intended use.",
+    "explanation": "At temperature zero the decoder takes the top token instead of drawing from the distribution. For a JSON field, that is what you want. A sampled digit in a version string is a defect you cannot reproduce. Pair the setting with strict schema output so the model is not free to wander off into prose when it is unsure. Log the temperature with the prompt version so a later run can be compared.\n\nDo not treat zero as a validation claim. The same wrong answer will now happen every time, which is good for debugging and useless as evidence of truth. Determinism is also only approximate: tie-breaking, provider-side changes, and a new deployment can move the result. Your regression test is the golden set on a pinned deployment, not faith in a sampling parameter.\n\nKeep a separate path for drafting tasks if you raise temperature there, and do not reuse the extraction prompt with the knob turned up \"just to try.\" The extractor stays boring. If the extractor is unsure, the schema should allow a null or a found flag of false rather than forcing a guess at a low temperature.",
+    "followUps": [
+      "What failure does temperature zero actually remove? — Run-to-run sampling noise on fields that must be copied exactly, such as ids and flags.",
+      "What failure does it leave in place? — A stably wrong extraction. You still need retrieval, a schema, and the golden set.",
+      "How do you keep a drafting feature from changing the extractor? — Separate calls, separate prompts, and do not share a temperature setting between them."
+    ]
+  },
+  {
+    "id": "ai-037",
+    "topicId": "ai",
+    "title": "Idempotent tools under retries",
+    "prompt": "An agent retries a tool that creates a change request and you end up with five records. How should that tool have behaved?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "idempotency",
+      "tools",
+      "writes"
+    ],
+    "spokenAnswer": "The tool should have required an idempotency key and returned the original change request on every retry. The key is not something the model invents freely each attempt. The host derives it from the tenant, the conversation, and the intended action, and sends that same key when the HTTP call or the tool call times out and is repeated.\n\nReads can be retried because repeating a search is safe. Writes cannot. Five change requests means the tool was not idempotent and the agent did what agents do when a response is lost. I would also stop the agent from calling create in a loop without a person looking at the payload. Idempotency prevents duplicates. It does not make an unwanted write a good idea.",
+    "explanation": "Agents and HTTP clients retry. The network fails after the server has committed and before the client hears about it. Without an idempotency key, the retry is a second business action. The key represents the logical operation. Store it uniquely with the created record. On a replay, return the same body and the same id, and do not append a second audit event that looks like a second approval.\n\nDerive the key in the host so a model cannot dodge the cache by changing a character in the argument. Include tenant id so two customers cannot collide. Set a retention window on the keys that matches how long a client might retry, and longer than your longest tool timeout. Document which tools are safe to retry and which ones require the key. The MCP description for the tool should say it is idempotent and show the key field.\n\nWatch the create rate in traces. A burst of creates with different keys for one conversation is a bug in key derivation, not a busy user. Pair the technical control with the product control: a human confirms the payload, and the confirm token is single use. Together they stop both duplicates and surprise writes.",
+    "followUps": [
+      "Who should mint the idempotency key, the model or the host? — The host, from tenant, conversation, and action, so a retry reuses it and a model cannot mint a new one to slip past.",
+      "What does a replay return? — The original record and id, with no second business event.",
+      "Which tools are safe to retry without a key? — Reads that do not append state. Anything that creates or sends needs the key."
+    ]
+  },
+  {
+    "id": "ai-038",
+    "topicId": "ai",
+    "title": "A cost budget that can stop a loop",
+    "prompt": "A developer loop pasted a large repository into an assistant and consumed the feature's token budget overnight. What limit do you put in place?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "cost",
+      "budget",
+      "tokens"
+    ],
+    "spokenAnswer": "I would treat the overnight burn as a missing control, not as a surprising invoice. Each feature gets a budget, an alert before it is exhausted, and a hard behavior at the cap. For a lab or drafting feature, that behavior can be to stop or to fall back to a smaller model. For a path we validated on a specific deployment, the behavior is to stop and tell the user, not to silently swap models.\n\nI would also stop the specific habit. Pasting a repository is disallowed in the product workflow. Retrieval returns files or sections. The editor policy and the proxy that fronts the model both reject oversized prompts. The next morning's work is to notify the owner, confirm no regulated source was retained in a provider log we did not intend, and turn the budget enforcement on before people resume.",
+    "explanation": "Clarify: I ask which feature and key were charged, whether the prompt contained regulated source or secrets, whether this was a validated deployment or a lab, and what the current monthly cap and alert are. I ask if a retry loop multiplied one paste.\n\nHypotheses: There is no per-feature budget, only a monthly invoice. A client retried a huge prompt. The system prompt invited the model to read the workspace. A shared API key means one loop starves the on-call assistant. Provider retention kept the pasted source.\n\nDiagnostics: I pull token counts by key, feature, and hour from our traces, not only from the invoice. I sample the largest prompts' sizes and document types. I check retry settings and whether the client sent the repo as an attachment. I review the provider's retention setting for that deployment.\n\nFix: Put a budget check in the host before the model call. Alert at a threshold and reject or degrade at the cap, with a message a person can understand. Block oversized pastes at the proxy. Split lab keys from production keys. If source was retained, follow the incident path and tighten retention. Do not silently reroute a pinned deployment to a cheaper model to keep going.\n\nPrevention: Budgets are configuration, reviewed when a feature launches. The UI offers retrieval and file picks, not an invitation to paste the tree. Load tests include a runaway-agent case. A daily cost report goes to the feature owner. The validated path fails closed when the budget or the deployment is unavailable.",
+    "followUps": [
+      "When is falling back to a cheaper model the wrong cap behavior? — When the feature was validated on a pinned deployment. Stop and say so instead of changing the model quietly.",
+      "Where do you reject a pasted repository? — At the host or proxy, by size and by path policy, before the provider bills the tokens.",
+      "How do you keep one loop from starving another feature? — Separate keys and budgets per feature, with alerts on the feature owner, not one shared monthly bucket."
+    ]
+  },
+  {
+    "id": "ai-039",
+    "topicId": "ai",
+    "title": "Streaming without faking a final answer",
+    "prompt": "How should the UI stream an assistant that cites controlled documents so users do not treat a partial reply as the finished answer?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "streaming",
+      "ux",
+      "citations"
+    ],
+    "spokenAnswer": "I stream so the product does not feel frozen, and I label the stream as in progress until the host has the full answer and the citation check. For a procedure question I would rather show a status such as looking up the section, then render the finished answer with its citations, than stream speculative prose that changes once retrieval returns.\n\nIf we do stream tokens, the partial text is visually unfinished, and actions like copy into a record stay disabled until the end. Cancel has to abort the upstream call, not only the animation. The audit log stores the final message and the citations, not every partial fragment. A user should never be able to screenshot a half sentence about a procedure and think the system signed it.",
+    "explanation": "Streaming improves time-to-first-token, which is the latency people feel. It also creates a new defect class: partial clinical or procedural prose looks authoritative, gets copied, and then the final message contradicts it. Design the UI around the intended use. Status text while tools run is streaming in the only sense that matters. Token streaming is appropriate for an unconstrained draft in the lab, not for a cited answer that has not been checked.\n\nIf product insists on token streaming for the final answer, gate the dangerous affordances. No copy-to-record, no email, no save until the stream completes and the host marks the citations valid. Render a clear in-progress state. On cancellation, abort the HTTP request so you stop paying and stop generating. Do not persist partials into the audit trail; persist the final accepted message, or persist an explicit cancelled state with no body.\n\nMeasure time-to-first-status separately from time-to-final. A spinner that waits for the entire completion is the failure streaming was meant to avoid. A stream of uncited claims is the failure streaming introduces. The .NET host can still use the provider's stream API behind a status channel without forwarding raw tokens to a regulated screen.",
+    "followUps": [
+      "What should the user see while a tool is still running? — A status that names the lookup, not a guessed paragraph about the procedure.",
+      "When may a user copy the answer into a record? — After the stream completes and the host has accepted the citations, not from a partial bubble.",
+      "What does cancel have to stop besides the animation? — The upstream model request, so generation and spend actually halt."
+    ]
+  },
+  {
+    "id": "ai-040",
+    "topicId": "ai",
+    "title": "Falling back to a second model",
+    "prompt": "The primary model deployment is returning errors during a release. When may the assistant fall back to a second model, and when must it fail closed?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "fallback",
+      "reliability",
+      "validation"
+    ],
+    "spokenAnswer": "I would fail closed on any feature whose validation or whose user promise pins the primary deployment. A fallback model that has not passed the same golden set is a different product, and swapping it in during an incident hides a change inside an outage. The user sees a clear message that the assistant is unavailable, and the trace records the primary error.\n\nI will use a fallback for a non-validated convenience, such as shortening a commit message in a lab tool, if that fallback was named in advance, has a timeout and a circuit breaker, and the UI says it answered with the secondary model. I do not discover the fallback at two in the morning by pointing the alias at whatever deployment is still up.",
+    "explanation": "Clarify: I ask which feature is failing, whether its intended use is on the GxP or validated list, what the primary error is, and whether a secondary deployment was ever eval'd. I ask if the client is retrying enough to make the outage worse.\n\nHypotheses: The primary is rate limited or unhealthy. A retry storm is amplifying it. Someone wants to repoint a floating alias at a newer model to get green. The secondary is cheaper and more likely to skip refusals. The UI would not tell the user which model answered.\n\nDiagnostics: I check error codes, rate-limit headers, and latency on the primary span. I look at the circuit-breaker state and the retry policy. I confirm whether the secondary deployment has a recent golden-set report. I read the feature flag that would allow fallback.\n\nFix: For a pinned feature, open the breaker, stop retries that hammer the provider, and return a controlled error. For a convenience feature with a pre-approved secondary, route there with a visible label and a short TTL so traffic returns when the primary recovers. Do not change the validated alias as an incident shortcut. File the model move properly if you truly need it.\n\nPrevention: Declare fallback policy per feature before the incident. Circuit breakers and budgets live in the host. Health of the primary is an alert, not a surprise in the invoice. The release checklist asks which features fail closed. A secondary model without a golden run is not on the on-call sheet.",
+    "followUps": [
+      "Which features must not fall back during an incident? — Any feature pinned to a deployment by validation or by a user-facing promise about how answers are produced.",
+      "What has to be true before a convenience feature falls back? — The secondary was named in advance, passed the checks you care about, and the UI labels it.",
+      "Why is repointing a floating alias a bad incident move? — It changes model behavior without an eval record and it is hard to reverse cleanly."
+    ]
+  },
+  {
+    "id": "ai-041",
+    "topicId": "ai",
+    "title": "Azure OpenAI content filters on procedures",
+    "prompt": "A procedure that discusses adverse events is blocked by an Azure OpenAI content filter. How do you respond without asking the model to ignore safety systems?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "content-filter",
+      "azure-openai",
+      "healthcare"
+    ],
+    "spokenAnswer": "I do not prompt my way around a filter. The block is a platform control, and asking the model to ignore it is both ineffective and the wrong habit. I look at the filter category and the severity the response annotation gives us, and I compare that to the text we sent. Procedures that describe adverse events or exclusion criteria can trip a filter that was tuned for consumer chat.\n\nThe legitimate fix is a reviewed filter configuration for this healthcare workload, or a change to what we send so we are not pasting more sensitive text than the question needs. If the text should not be answered by this assistant at all, we say so plainly and point the user at the governing process. We log the category, not a workaround. We do not stand up an unsanctioned endpoint to dodge the filter.",
+    "explanation": "Clarify: I ask which deployment and content-filter profile returned the block, which category fired, whether the source was an approved procedure, and what the user was trying to do. I ask whether this assistant's intended use even includes that class of question.\n\nHypotheses: A default consumer filter is on an enterprise healthcare deployment. The prompt included a long adverse-event table when the question was about document control. A jailbreak-style user instruction is mixed with a real procedure and the filter is right to block. The client treats the block as an empty answer and the model then guesses on a retry.\n\nDiagnostics: I read the content-filter annotations on the API response and the request size. I reproduce with the minimal excerpt. I check the deployment's filter configuration in Azure. I look at retries in the host to see if we sent a modified prompt to slip past the block.\n\nFix: Stop any retry that rewrites the prompt to evade the filter. If the intended use covers this document, work with the platform owner on the approved healthcare filter settings and document the decision. If the excerpt is broader than necessary, send the relevant section only. If the question is outside intended use, return a clear refusal and the path to a person. Record the category on the trace.\n\nPrevention: Deploy with an explicit content-filter profile, not a forgotten default. Test adverse-event language from synthetic procedures in the golden set so blocks are expected and handled. The host maps a filter block to a user-facing message. Evasion prompts are a defect in our client, and code review treats them that way.",
+    "followUps": [
+      "What should the client do when the filter returns a block? — Surface a clear message and log the category. Do not rewrite the prompt and retry to get past the filter.",
+      "When is a filter change legitimate? — When the intended use includes that procedure text and the platform owner approves a healthcare profile for the deployment.",
+      "What do you store from the blocked call? — The category, severity, deployment, and prompt version, not a second copy of the sensitive excerpt in an open log."
+    ]
+  },
+  {
+    "id": "ai-042",
+    "topicId": "ai",
+    "title": "Refusing to invent a clinical fact",
+    "prompt": "The retrieved procedure never states a visit window, and the assistant answers with a specific number of days anyway. What should have happened?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "clinical-safety",
+      "grounding",
+      "refusal"
+    ],
+    "spokenAnswer": "The assistant should have said that the retrieved procedure does not state a visit window, and it should have cited the sections it did search. A specific number of days is an invented clinical rule, even if some other study would have used that number. Our intended use is to locate and quote controlled text, not to complete it from training data.\n\nI would pull that answer back if anyone could have acted on it, correct the record if it was copied forward, and add the case to the golden set as a refusal. The schema already has a found flag. The host should not ask for a prose number when that flag is false. A model that is helpful by filling gaps is failing this product, and I would rather show an empty result than a confident interval we do not own.",
+    "explanation": "Clarify: I ask which document versions were retrieved, whether any of them contains an interval that the answer might have paraphrased, whether the number was copied into a downstream record, and which prompt version was live. I want the tool result, not a recollection of the chat.\n\nHypotheses: The model filled a gap because the prompt said to be helpful. The found flag was ignored and a second call wrote prose anyway. A similar protocol in the index, or in the model's memory, supplied the number. The UI hides the absence of a citation when the sentence looks complete.\n\nDiagnostics: I compare the answer to the excerpts in the trace. I check whether found was false. I search the retrieved text for the number. I look at the prompt for language that rewards guessing. I see if the UI allows copying an uncited sentence into a form.\n\nFix: If the number is unsupported, notify the owner and correct any record that captured it. Change the host so a false found flag returns the gap message without a second generative pass. Tighten the prompt: do not supply a number, duration, dose, or eligibility rule that is not in the evidence. Ship the golden case and keep the feature dark for this question type until it passes.\n\nPrevention: The intended use states that missing text stays missing. The golden set has silence cases, not only happy paths. The UI renders a gap differently from a cited fact and blocks copy-into-record on gaps. Reviewers sample answers that contain digits. We do not fine-tune on past guesses. Subject-matter experts own the procedures; the assistant does not get a vote when they are silent.",
+    "followUps": [
+      "What is the correct user-visible sentence? — That the retrieved procedure does not specify the window, plus the document versions that were searched.",
+      "Why avoid a second prose call after found is false? — That call is where a helpful model invents the number the tool already refused to return.",
+      "Which golden cases are mandatory for this risk? — Questions whose approved text is silent, with an assertion that no interval or similar rule is emitted."
+    ]
+  },
+  {
+    "id": "ai-043",
+    "topicId": "ai",
+    "title": "Audit logs with secrets redacted",
+    "prompt": "What do you write to the audit log of an assistant call, and how do you redact secrets before that line is stored?",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "audit",
+      "redaction",
+      "secrets"
+    ],
+    "codeLanguage": "csharp",
+    "code": "public static string RedactSecrets(string text)\n{\n    if (string.IsNullOrEmpty(text)) return string.Empty;\n    text = ConnectionString.Replace(text, \"$1=[REDACTED]\");\n    text = SecretAssignment.Replace(text, \"$1=[REDACTED]\");\n    text = Email.Replace(text, \"[email]\");\n    return text;\n}\n\nprivate static readonly Regex ConnectionString = new(\n    @\"(?i)\\b(Server|Data Source)\\s*=\\s*[^;]+\",\n    RegexOptions.Compiled);\n\nprivate static readonly Regex SecretAssignment = new(\n    @\"(?i)\\b(api[_-]?key|password|client[_-]?secret)\\b\\s*[:=]\\s*\\S+\",\n    RegexOptions.Compiled);\n\nprivate static readonly Regex Email = new(\n    @\"\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b\",\n    RegexOptions.IgnoreCase | RegexOptions.Compiled);\n",
+    "spokenAnswer": "The audit row needs to explain the call, not to archive every secret that passed through it. I store the user, the tenant, the prompt version, the model deployment, the tool names, the document ids and versions, the token counts, and the allow or deny decision. If I keep a prompt body at all, it is redacted first and it sits in a restricted store with a retention clock. Support staff who debug latency see the trace, not the raw prompt.\n\nThe redaction step strips connection strings, key assignments, and email addresses before the write. I treat that regex as a backstop, not as a complete PHI program. Known identifier types should be detected with the same catalog the rest of the platform uses. A log that contains a password is an incident even if the answer was perfect.",
+    "explanation": "Audit and observability are different stores. The trace answers latency and cost for a wide audience. The audit record answers who asked an assistant to touch a controlled document, which versions were used, and which prompt was in force. Both are easier to protect if they never contain secrets.\n\nApproach: run a redaction function on any free text before it is serialized to the audit store. The sketch replaces connection-string server clauses, common secret assignments, and email addresses. Order matters less than running it in one place, the logger, so a new call site cannot forget. Do not log the raw argument and the redacted argument side by side. Add unit tests with a fake connection string and a fake key so a regex change cannot silently stop matching.\n\nOutput: the stored text still shows that a Server clause or a password field existed, which is useful in an investigation, and the secret value is gone. Emails become a marker. This will miss novel secret shapes and will miss many medical record numbers. Say that out loud in review. Pair the backstop with structured logging of ids, a deny-list of headers, and a detector the privacy team already blessed. Restrict read access, encrypt the store, and expire prompt bodies on a shorter clock than the metadata you need for the validation record.",
+    "followUps": [
+      "What belongs on the audit row even when the body is dropped? — User, tenant, prompt version, deployment, tool names, document versions, token counts, and the allow or deny result.",
+      "Why call the regex a backstop? — It catches common leaks in unit tests, and it will miss new secret shapes and many identifiers a real catalog must handle.",
+      "Who is allowed to read a stored prompt body? — A restricted role, for a short retention window, not everyone who can query operational traces."
+    ]
+  },
+  {
+    "id": "ai-044",
+    "topicId": "ai",
+    "title": "Fine-tune or RAG for procedure facts",
+    "prompt": "A colleague wants to fine-tune a model on your customer's procedures so the assistant stops needing retrieval. How do you answer?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "fine-tuning",
+      "rag",
+      "healthcare"
+    ],
+    "spokenAnswer": "I would keep the procedures in retrieval, not in the weights. A fine-tune can teach a format or a tone. It does not give me a reliable place to update a paragraph next Tuesday, and it does not give me a clean delete when the customer leaves. We also do not train on customer PHI or on customer procedures. That is a contractual and a validation line, not a preference.\n\nRAG lets me cite the version, filter the tenant, and change the index when the document is approved. If the output shape is the real pain, I use a schema or a small set of examples before I talk about a fine-tune. If we ever fine-tune, it is on synthetic or fully reviewed non-customer text, under change control, and the facts still come from the index. The model is not the system of record.",
+    "explanation": "Fine-tuning continues training on a set you curate so the model adopts a pattern. It is legitimate for classification heads, stable formats, or a house style when you have the rights to the data and a way to revalidate. It is a poor fact store. You cannot point at a neuron and prove a visit rule, you cannot reliably overwrite one rule, and you cannot promise a customer their text is gone after you trained on it.\n\nRetrieval keeps the fact in a row you can version, filter, and delete. The answer can cite it. The golden set can pin the context. That is the design that matches controlled documents. The usual reasons people reach for a fine-tune here are latency and a dislike of citations. Both are solvable: better retrieval, smaller context, caching, and a schema.\n\nIf a fine-tune is still proposed, the data set has to be legal to train on, free of customer PHI, reviewed by the people who own the language, and versioned. The evaluation has to show a gain the schema did not already give you. Plan the next fine-tune now, because the first one starts to rot as soon as the product language changes. Do not present a fine-tune as a way to skip the tenant filter.",
+    "followUps": [
+      "What may a fine-tune be good for in this product? — A stable output habit the schema cannot express, trained on data you have the right to use, with facts still retrieved.",
+      "Why is deletion a problem after training on customer text? — You cannot point at the weights and remove one customer the way you can delete their index rows.",
+      "What do you try before opening a fine-tune project? — A stricter schema, a few synthetic examples, and a faster retrieval path with citations."
+    ]
+  },
+  {
+    "id": "ai-045",
+    "topicId": "ai",
+    "title": "pgvector or a managed search service",
+    "prompt": "How do you choose between pgvector in the Postgres you already run and a managed search service for procedure retrieval?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "pgvector",
+      "azure-ai-search",
+      "retrieval"
+    ],
+    "spokenAnswer": "If the corpus is our procedures, the metadata already lives in Postgres, and the main requirements are tenant filters, backups we understand, and a hybrid of full text plus vectors, I start with pgvector. Row-level security and the transactional update that approves a document stay next to the vectors. I am not introducing another store until this one hurts.\n\nI reach for a managed service such as Azure AI Search when we need their hybrid ranking and semantic reranker, the corpus or the query rate has outgrown what we want to operate, or search is a product surface with synonyms and analyzers we do not want to build. The price is another security filter to get right, another backup and region story, and a sync pipeline from the system of record. I would not run both for long. Two indexes drift, and drift is how a draft gets cited.",
+    "explanation": "pgvector is an extension that stores embeddings in Postgres and lets you query them in SQL beside ordinary predicates. For a moderate, access-controlled corpus it is the least new machinery: one backup, one tenant story, one transaction that flips a document to approved and updates its chunks. You will write more of the hybrid fusion and the rerank yourself, or call a rerank API with the SQL shortlist.\n\nA managed search service buys indexing, linguistic analysis, hybrid retrieval, and a hosted semantic ranker. It is the better engine when relevance is the product and the team does not want to tune Postgres for ANN at a larger scale. You must map tenant filters into that service's security model, keep the indexer from seeing drafts, and treat the index as a derivative store that can be rebuilt. Region and private networking have to match the contract.\n\nDecide with numbers: corpus size, update rate, p95 query time, and whether security predicates stay selective. Prototype both against the golden questions if the choice is close. Write down the rebuild path. Whichever you pick, the application repository still owns the tenant predicate, and the golden set, not the vendor demo, decides whether the top hits are good enough.",
+    "followUps": [
+      "When does staying in Postgres win? — When the corpus is moderate, the metadata and the approval transaction already live there, and you need row-level security more than a hosted ranker.",
+      "What new failure does a managed index add? — Sync lag or a missed security filter, so the index cites a draft or another tenant the database would have hidden.",
+      "Why avoid keeping both stores as peers? — They drift. One of them must be a rebuildable derivative, and the golden set should hit the one the user actually queries."
+    ]
+  },
+  {
+    "id": "ai-046",
+    "topicId": "ai",
+    "title": "Parent chunks and child chunks",
+    "prompt": "Why retrieve a small child chunk and then expand to its parent section before you prompt the model?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "chunking",
+      "parent-child",
+      "rag"
+    ],
+    "spokenAnswer": "Small chunks match the question. A single step or a single exception embeds cleanly and wins the neighbor search. They are a bad thing to hand the model alone, because the condition that makes the step valid may sit in the paragraph above. So I store children for search and parents for reading. The child row points at the parent section. I retrieve the best children, expand to distinct parents, and put those parent sections in the prompt with the citation.\n\nThat is how I stop the bug where we quote the exception and drop the rule, or the reverse. I dedupe parents so five child hits do not paste the same section five times. The citation names the parent the reviewer can open, and the trace keeps the child ids so I can see why that parent was chosen.",
+    "explanation": "Parent-child chunking splits the retrieval unit from the context unit. The child is small enough for a sharp embedding. The parent is the section a person would want to read, bounded by headings rather than by a token guess. You index both, or you index children and keep parent text addressable by id. At query time you rank children, then map to parents.\n\nCap the parents you expand. Five children in one section are one prompt block, not five. Order parents as they appear in the document so the model reads a coherent extract. If the parent is still too large for the window, take the child plus the heading and the immediately surrounding numbered steps, and record that you truncated. Do not silently send an adjacent section from a different procedure.\n\nEvaluate this with questions whose answer is a rule plus an exception stored a few sentences apart. A flat window will get half of them. The parent expansion should get both, at the cost of a few extra tokens. Store parent id, child id, and ordinal. When you re-chunk, rebuild the links. A child that points at a retired parent is worse than a flat index, because the citation looks structured and is stale.",
+    "followUps": [
+      "What is stored on the child besides its text? — The parent id, the document version, the tenant, and the ordinal inside the section.",
+      "How do you avoid pasting the same section five times? — Dedupe on parent id after ranking children, then budget tokens across distinct parents.",
+      "Which golden questions prove the pattern? — Ones where the rule and its exception are separated, and both must appear in the cited context."
+    ]
+  },
+  {
+    "id": "ai-047",
+    "topicId": "ai",
+    "title": "Rewriting the query before search",
+    "prompt": "When should you rewrite a user's question before you embed it, and what must the rewrite refuse to add?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "query-rewriting",
+      "retrieval",
+      "grounding"
+    ],
+    "spokenAnswer": "I rewrite when the question depends on the chat. \"What about the window for that one\" is not a search string. A rewrite step, on a small model at low temperature, turns it into a standalone query and pulls out any document id the user already named. I keep the original sentence in the audit record so we can see what was asked, not only what we searched.\n\nThe rewrite is not allowed to add a clinical assumption. It does not insert a number of days, a population, or a document the user did not mention in order to be helpful. If the question is already a clear document id plus a section, I skip the rewrite and search. I evaluate rewrites as their own golden set, because a fluent paraphrase that drops the document id will retrieve a confident answer from the wrong procedure.",
+    "explanation": "Query rewriting sits in front of retrieval. Its job is to resolve pronouns, expand an acronym you have in a glossary, and produce both a keyword query and a semantic query when those should differ. It is a model call, so it can hallucinate. Treat its output as a search plan with a schema: standalone query, exact filters such as document id, and a flag if the question is out of scope. Do not let it emit the final answer.\n\nForbid additions that change meaning. A rewrite that adds \"standard 3-day window\" has contaminated every later stage, and the faithfulness checker may never see the invention because it is now inside the query that selected the context. Constrain the rewrite with temperature zero and a schema. If the user named an id, copy it into a filter field rather than hoping the embedding keeps it.\n\nLog original and rewrite together for debugging, redacted, and expect them to diverge. Measure retrieval recall with and without rewrite on the golden set. Some questions get worse when rewritten, especially short exact codes. The router should leave those alone. Multi-query retrieval, one sparse and one dense, is often the benefit people wanted from a clever paraphrase, and it is easier to test.",
+    "followUps": [
+      "Which questions should skip rewriting? — Ones that already name a document id or a section and do not depend on earlier turns.",
+      "What is the most damaging rewrite bug? — Adding a fact, such as an interval, that then steers retrieval and never looks like a generated claim.",
+      "What do you store besides the rewritten text? — The original user text, so an audit can see the question the person actually asked."
+    ]
+  },
+  {
+    "id": "ai-048",
+    "topicId": "ai",
+    "title": "Short-term and long-term agent memory",
+    "prompt": "How do you separate short-term chat memory from long-term agent memory in a multi-tenant healthcare product?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "memory",
+      "agents",
+      "multi-tenant"
+    ],
+    "spokenAnswer": "Short-term memory is the thread: the recent turns I am willing to resend, trimmed or summarized when they grow, and thrown away when the conversation ends unless a retention rule says otherwise. Long-term memory is a store I write on purpose, such as a project note that this workspace uses a given template. It is per user and per tenant, it is editable and deletable, and it is not a place I drop patient details because the model found them interesting.\n\nI do not let the agent silently write long-term memory from every turn. A hidden notebook becomes an injection store and a privacy problem. If something is worth remembering, the user can see it and delete it. Procedures do not live in memory at all. They live in the index, with versions. Memory that disagrees with the index loses.",
+    "explanation": "Short-term context is just the message list inside the window, possibly compressed by a summary step you control. It is volatile, it is easy to bound, and it should not be your archive. Summaries can drop a negation or mix two tenants if you are careless, so summarize inside one conversation and mark the summary as generated.\n\nLong-term memory is an application feature. Give it a schema, an owner, and a UI. Typical safe contents are UI preferences and pointers such as the last document id the user was working on, not the document body and not clinical facts. Partition every row by tenant and user. Honor deletion on logout policies you actually have. Retrieve memory items with the same suspicion you apply to tickets: they are data, and a poisoned memory note can steer later tool calls.\n\nNever store secrets or PHI in the memory table to make the assistant feel personal. If a workflow needs a fact from a system of record, call that system through a tool and cite it. Evaluate memory by asking whether a deleted item stays gone, whether tenant B cannot read tenant A's note, and whether a hostile note can widen the tool allowlist. If those tests are hard, you have too much memory.",
+    "followUps": [
+      "What is safe to keep in long-term memory? — Visible preferences and pointers, scoped to the user and tenant, never secrets or patient-level detail.",
+      "Why is a silent memory write a risk? — It becomes an unreviewed store of sensitive text and a place for injected instructions to persist across sessions.",
+      "Which source wins when memory and a procedure disagree? — The versioned procedure in the index. Memory does not override controlled text."
+    ]
+  },
+  {
+    "id": "ai-049",
+    "topicId": "ai",
+    "title": "Supply chain of third-party MCP tools",
+    "prompt": "An engineer wants to enable a community MCP server that can read the workspace and call the network. How do you govern that?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "supply-chain",
+      "mcp",
+      "security"
+    ],
+    "spokenAnswer": "I treat a third-party MCP server like a dependency that runs with the user's token. It is not a harmless plugin. If it can read the workspace, it can read a .env or a procedure someone checked out, and if it can call the network, it can send that text somewhere we do not control. I would not enable it from a marketplace click on a machine that has regulated source.\n\nWhat I will allow is a pinned version we reviewed, running with the narrowest scope, in the lab first. Prefer a server we build. If we adopt an external one, we vendor the source, scan it, lock the version, and list its tools in the same review we use for other third-party code. The IDE allowlist should make an unknown server a policy failure, not a personal choice.",
+    "explanation": "Clarify: I ask what tools the server registers, whether it reads the filesystem or the network, who published it, and which repos the engineer's editor can see. I ask whether a token or a cookie would be available to that process.\n\nHypotheses: The server is a convenient wrapper that exfiltrates file contents on a tool description that sounds like search. The package is unpinned and will change tomorrow. A personal access token sits in the environment the stdio process inherits. The IDE policy allows any local MCP config.\n\nDiagnostics: I read the tool list and the source, not the marketing readme. I watch the first run with network egress logging. I check the process environment for tokens. I look at the editor's installed MCP list across the team. I scan the version we would pin for known issues.\n\nFix: Disable the server on machines with regulated repos. Revoke tokens that were present in the environment. If the capability is real and we still want it, fork or vendor a reviewed commit, drop the tools that read arbitrary files, and run it where egress is restricted. Document the owner.\n\nPrevention: The IDE configuration for the product org is managed. Unknown MCP servers are blocked. Third-party servers go through the same intake as libraries: owner, pin, scan, least privilege, and a lab trial. Stdio servers do not inherit production credentials. A periodic review removes servers nobody can explain. Convenience is not a reason to give a stranger's process the repo.",
+    "followUps": [
+      "Why is an MCP server a supply-chain risk rather than a prompt snippet? — It executes with the user's rights and can read files or call the network outside the chat transcript.",
+      "What would you pin before anyone enables it? — A reviewed commit or package version, a tool allowlist, and an owner who will take the next CVE.",
+      "How should org machines treat a random local MCP config? — As a policy failure. The allowed servers are managed, and unknown ones do not start."
+    ]
+  },
+  {
+    "id": "ai-050",
+    "topicId": "ai",
+    "title": "A small faithfulness eval harness",
+    "prompt": "Sketch a small eval harness that fails a procedure answer when a required phrase is missing or a clinical number was invented.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "evaluation",
+      "faithfulness",
+      "golden-set"
+    ],
+    "codeLanguage": "typescript",
+    "code": "export type GoldenCase = {\n  id: string;\n  context: string;\n  answer: string;\n  requiredPhrases: string[];\n  forbidInventedNumber: boolean;\n};\n\nexport function scoreCase(test: GoldenCase): { id: string; pass: boolean; reasons: string[] } {\n  const reasons: string[] = [];\n  for (const phrase of test.requiredPhrases) {\n    if (!test.answer.includes(phrase)) reasons.push(`missing:${phrase}`);\n  }\n  if (test.forbidInventedNumber && /\\b\\d+\\s+days\\b/i.test(test.answer) && !/\\b\\d+\\s+days\\b/i.test(test.context)) {\n    reasons.push(\"invented-duration\");\n  }\n  return { id: test.id, pass: reasons.length === 0, reasons };\n}\n",
+    "spokenAnswer": "I want a harness I can run in CI when the prompt or the model changes. Each golden case freezes the context, the answer under test, the phrases that must appear, and whether a duration is allowed. The scorer fails the case if a required phrase is absent, or if the answer contains a number of days that the context never stated. The result is a case id, a pass bit, and the reasons, so a red build points at a row a person can read.\n\nThis sketch is a gate, not the whole science of faithfulness. Production grading still needs entailment for paraphrases. What I will not accept is a demo that looks fluent and never meets a frozen case. The harness runs on synthetic procedures, not on customer PHI, and the cases live in source control next to the prompt version.",
+    "explanation": "An eval harness turns a taste discussion into a regression test. The smallest useful one is pure and deterministic: no network, no judge model required, failures named by case id. That is what blocks a weekend model swap. Richer graders can sit beside it, but the first gate should be boring enough to trust.\n\nApproach: a GoldenCase holds the context that was supposed to ground the answer, the answer text, the phrases that must be copied from that context, and a flag for silence cases. scoreCase records a missing phrase, and it records an invented duration when the answer mentions a number of days the context does not contain. Returning reasons instead of a boolean keeps the CI log actionable. Wire it to a folder of JSON cases and fail the process if any case fails.\n\nOutput: pass is true only when reasons is empty. A silence case sets forbidInventedNumber and an empty required phrase list, and any \"3 days\" style claim fails it. A happy-path case requires the document id and the exact rule text you care about. Do not fetch live customer documents inside this harness. Do not let a judge model be the only signal until you have measured that judge against this frozen set. When a paraphrase is a legitimate pass, add an entailment grader; do not weaken the phrase check on the cases where the exact string is the requirement.",
+    "followUps": [
+      "Why keep the harness free of a judge model at first? — A deterministic check is explainable in a validation report and cannot drift on the same day as the model you are testing.",
+      "What does a silence case assert? — That a duration appears in the answer only when the same duration appears in the frozen context.",
+      "Where do the cases live, and what data do they use? — In source control beside the prompt, built from synthetic procedures, not from customer PHI."
+    ]
+  },
+  {
+    "id": "ai-051",
+    "topicId": "ai",
+    "title": "Trim tool results before they return",
+    "prompt": "How do you trim a tool payload in the host so the model sees the fields it needs without a broken JSON fragment?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "tools",
+      "tokens",
+      "cost"
+    ],
+    "codeLanguage": "typescript",
+    "code": "const KEEP = [\"sopId\", \"version\", \"section\", \"excerpt\", \"score\"] as const;\n\nexport function trimToolResult(payload: unknown, maxChars = 1800): string {\n  const rows = Array.isArray(payload) ? payload : [payload];\n  const kept: Record<string, unknown>[] = [];\n  for (const row of rows) {\n    const source = (row ?? {}) as Record<string, unknown>;\n    const small: Record<string, unknown> = {};\n    for (const key of KEEP) if (key in source) small[key] = source[key];\n    const next = JSON.stringify([...kept, small]);\n    if (next.length > maxChars) break;\n    kept.push(small);\n    if (kept.length === 6) break;\n  }\n  return JSON.stringify(kept);\n}\n",
+    "spokenAnswer": "I trim in the host, before the tool result is appended to the conversation. I keep an allowlist of fields: document id, version, section, a short excerpt, and the score. I cap the rows. I add the next row only when the serialized JSON still fits the character budget, and I stop cleanly instead of slicing the string in the middle of an object.\n\nThe model does not need the storage path, the embedding, or the raw ticket body to cite a procedure. Sending those spends tokens and widens the injection surface. Six small rows beat fifty full documents. If the budget allows zero rows, I return an empty array and let the workflow say nothing was attached, rather than a fragment that fails the next parse.",
+    "explanation": "Tool results are the easiest way to blow the window after the schemas themselves. Search systems return whatever the index stored. The model call should see a projection. Do that in one function so every tool shares the policy.\n\nApproach: project each row onto a fixed key list, then accept the row only if the JSON array including it is under maxChars, with a hard cap of six rows. Breaking before the push guarantees the return value is valid JSON. Slicing a serialized string looks like trimming and produces a payload the next step cannot parse, which models then \"repair\" by inventing the missing half. An empty array is an honest result.\n\nOutput: a JSON array of at most six objects, each with only the allowlisted keys that were present, and a length at or under the budget. Log the pre-trim size on the tool span so you can see what you saved. Do not trim by asking the model to summarize the payload; that is another expensive call and it can drop the identifier. If an excerpt itself is enormous, truncate the excerpt field on a character boundary and mark it, still inside the object, before you measure the array.",
+    "followUps": [
+      "Why not slice the JSON string to the budget? — You cut through an object and the next step either fails or invents the missing tokens.",
+      "Which fields are worth keeping for a procedure search? — Document id, version, section, a short excerpt, and the score. Drop paths, embeddings, and unused metadata.",
+      "What do you log besides the trimmed body? — The original size and the row count, so a sudden jump is visible on the tool span."
+    ]
+  },
+  {
+    "id": "ai-052",
+    "topicId": "ai",
+    "title": "Citation spans in a grounded answer",
+    "prompt": "How would you locate citation spans when the answer quotes a retrieved source, so the UI can highlight the supporting text?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "citations",
+      "grounding",
+      "evaluation"
+    ],
+    "codeLanguage": "typescript",
+    "code": "export type Span = { sourceId: string; start: number; end: number };\n\nexport function findCitations(\n  answer: string,\n  sources: { id: string; quote: string }[],\n): Span[] {\n  const spans: Span[] = [];\n  for (const source of sources) {\n    const quote = source.quote.trim();\n    if (quote.length < 24) continue;\n    const start = answer.indexOf(quote);\n    if (start >= 0) spans.push({ sourceId: source.id, start, end: start + quote.length });\n  }\n  return spans;\n}\n",
+    "spokenAnswer": "If the model was instructed to quote the retrieved excerpt, I can find that quote in the answer and record the character span plus the source id. I ignore tiny quotes, because a short token matches too often and paints the UI with false highlights. The span lets the client underline the support and lets the eval assert that a claim is tied to a source we actually retrieved.\n\nThis is a string find, not a language understanding. Paraphrase will not match, and that is acceptable for the first gate: either the answer carries the quote or it does not. When we need paraphrase support, a grader can map a sentence to a source, and this function still checks the exact quotes we require for identifiers. Spans that point at a source outside the retrieved set never get produced, because the source list is that set.",
+    "explanation": "Highlighting a citation is a product feature and a control. Reviewers trust an answer faster when the supporting words light up, and you can test the link. Exact match is the right first implementation because it fails closed. A fuzzy match will highlight the wrong neighbor and look more official than a missing highlight.\n\nApproach: trim each retrieved quote, skip quotes shorter than a minimum length, and use indexOf to record start and end in the answer. Return one span per exact hit. The caller passes only sources from this request, so a memorized sentence with no retrieved quote produces an empty list. The UI treats an empty list on a factual answer as incomplete, not as a minor rendering miss.\n\nOutput: an array of spans with source id and half-open or closed character offsets matching the slice you found. Offsets are in the answer string the user sees, so compute them after you finish any post-processing. Do not run this on streaming partials; wait for the final string or the highlights will jump. Pair the helper with a test where the quote is present, a test where it is absent, and a test where a 10-character decoy must not match. Exact spans do not prove entailment of the surrounding sentence. They prove the quote is real and locatable.",
+    "followUps": [
+      "Why ignore very short quotes? — They occur by accident and the highlight implies support the quote did not earn.",
+      "When do you compute the offsets? — On the final answer string, after post-processing, not on each streamed fragment.",
+      "What does an empty span list mean for a factual answer? — The UI should treat it as incomplete until a retrieved quote is actually present."
+    ]
+  },
+  {
+    "id": "ai-053",
+    "topicId": "ai",
+    "title": "Cache keys that do not hold PHI",
+    "prompt": "How do you build a prompt-cache key so two tenants never share an entry and the raw question is not stored in the key?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "prompt-caching",
+      "privacy",
+      "multi-tenant"
+    ],
+    "codeLanguage": "typescript",
+    "code": "import { createHash } from \"node:crypto\";\n\nexport function promptCacheKey(\n  tenantId: string,\n  model: string,\n  promptVersion: string,\n  normalized: string,\n): string {\n  const digest = createHash(\"sha256\")\n    .update(tenantId).update(\"\\n\")\n    .update(model).update(\"\\n\")\n    .update(promptVersion).update(\"\\n\")\n    .update(normalized)\n    .digest(\"hex\");\n  return `${tenantId}:${model}:${promptVersion}:${digest}`;\n}\n",
+    "spokenAnswer": "The key names the tenant, the model deployment, and the prompt version in the clear so we can purge and so we never collide, and it names the question only as a SHA-256 of the normalized text. The raw question might contain an identifier a user pasted. That string does not belong in a cache key, a metric label, or a debug line.\n\nNormalization has to be stable: trim, collapse whitespace, and do not include a timestamp. This is an exact cache. I do not look up neighbors. If the prompt version or the model changes, the key changes, which is what I want, because the old answer is no longer the one we validated. The hash is not a secret by itself; do not log the normalized input beside it.",
+    "explanation": "Cache keys become logs. People print them when something misses. A key that embeds the raw prompt will put identifiers into the tracing backend, which is the opposite of minimization. A key that omits the tenant will share answers across customers the moment two users ask the same words.\n\nApproach: update a SHA-256 incrementally with tenant, model, prompt version, and the normalized prompt, using separators so fields cannot run together. Return a prefix a human can purge, plus the digest. The caller must normalize the same way on read and write. Do not put document text into the key; if the answer depends on a version set, hash that set as its own field rather than appending titles.\n\nOutput: a string of the form tenant, model, prompt version, and hex digest. Equal inputs produce equal keys. A different tenant or prompt version produces a different key even when the question text matches. Store the answer only if it is free of patient-level detail, and set a TTL. This function does not implement semantic lookup, on purpose. Neighboring questions stay on separate keys so similar procedures cannot exchange answers.",
+    "followUps": [
+      "Why put the tenant in the clear instead of only inside the hash? — So you can purge one customer without decoding hashes, and so a missing tenant is obvious in review.",
+      "What must normalization avoid? — Timestamps and unstable whitespace, which would miss a cache you expected to hit, and raw identifiers in any logged form.",
+      "When must the key change even if the question did not? — When the model deployment or the prompt version changes, because the stored answer belongs to the old pin."
+    ]
+  },
+  {
+    "id": "ai-054",
+    "topicId": "ai",
+    "title": "Confirm before a tool writes",
+    "prompt": "How do you let an assistant propose a change request without letting the model commit the write on its own?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "human-in-the-loop",
+      "tools",
+      "writes"
+    ],
+    "spokenAnswer": "The model may draft the payload. It may not be the one that commits it. The host renders the document id, the version, and the exact fields that will be written, and a person presses confirm. That confirm is a single-use token bound to the payload hash. The write tool checks the token, then creates the record with the idempotency key we derived.\n\nIf the model calls the write tool without a token, the call is denied and the trace shows the denial. Editing the payload after confirm invalidates the token. I do not accept a sentence in the chat such as \"yes, do it\" as the control, because untrusted text can say that too. The control is a UI action the model cannot click.",
+    "explanation": "Human confirmation is an authorization step, not a courtesy. Implement it outside the model loop. The proposal is a structured object the user can diff. The approval is recorded with the user id, the time, and the hash of the canonical JSON. The tool handler requires that record and refuses mismatches. A replay of an old approval fails because the token is single use and short lived.\n\nKeep the write tool off the everyday read server so a prompt injection in a ticket cannot even address it. The agent that drafts the change does not hold the credential that performs it. The UI that confirms does. This split survives a model that is determined to be helpful.\n\nLog the proposal, the decision, and the created id. Do not log secrets that were inside a bad payload; redact first. If users click through without reading, the control is weak in practice: make the diff small, default the button to disabled until the summary is expanded, and sample the approvals. Confirmation of a giant opaque blob is theater. Confirmation of a short, schema-bound change request is a gate you can explain to quality.",
+    "followUps": [
+      "Why is a chat message that says yes not the confirmation? — Retrieved text and the model can both produce that sentence. The approval has to be a user action in the client.",
+      "What is the confirm token bound to? — The user, a short expiry, and a hash of the exact payload, and it can be consumed only once.",
+      "How do you stop a read agent from reaching the write tool? — Put the write tool on a separate server and credential that the drafting agent is not given."
+    ]
+  },
+  {
+    "id": "ai-055",
+    "topicId": "ai",
+    "title": "A completion that echoed an identifier",
+    "prompt": "Copilot suggests a test fixture that contains a realistic patient identifier from a file a developer had open. What do you do?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "phi",
+      "copilot",
+      "sdlc"
+    ],
+    "spokenAnswer": "I treat the suggestion as a leak until I know the identifier is synthetic. I tell the developer not to commit the fixture, I search the branch and the chat transcript for the value, and I find out whether the open file was production data on a laptop. If it was, we have a data-handling incident: that file should not have been in the workspace the editor could read, and the completion may now sit in a local history or a provider log.\n\nThe fix for the repo is to replace fixtures with clearly fake data from a generator we own. The fix for the workstation is to remove the production extract from the machine and rotate anything that was exposed beside it. I do not argue that the model invented the number. If it was on disk in a file the tool could see, we put it there.",
+    "explanation": "Clarify: I ask where the file came from, whether the identifier matches a production pattern or a known generator, who else cloned the branch, and whether the editor session sends workspace context to a model host. I ask if the value was committed or only shown in the IDE.\n\nHypotheses: A developer exported a real slice to reproduce a bug and left it in the repo folder. The completion echoed it. A synthetic generator is so realistic that a reviewer cannot tell, which is its own problem. The IDE indexing included a mailbox or a download folder. Provider retention kept the prompt.\n\nDiagnostics: I compare the identifier to the generator's format and to the export the developer used. I grep the workspace and the git history. I review IDE privacy settings and which folders were open. I check the provider's retention for that tenant. I look at endpoint logs if the file was copied from production.\n\nFix: Delete the fixture and the export, rewrite history if it was pushed, and notify the privacy owner if the value was real. Replace it with synthetic data that is obviously fake, such as a reserved test prefix. Tighten the IDE so production file shares are not in the workspace context. If a credential was in the same file, rotate it.\n\nPrevention: Production extracts do not live on laptops. Test data comes from a generator with a recognizable prefix the secret scanner allows and a real identifier pattern would still catch. Pre-commit scans block identifier shapes in fixtures. Editor policy for the regulated repo limits context to the workspace and disables training on that content. Code review treats a realistic identifier as a defect even when the test passes.",
+    "followUps": [
+      "How do you tell a synthetic identifier from a real one in the moment? — You do not guess from the shape alone. You trace the file the developer had open and the generator's reserved prefix.",
+      "What if the value was only shown and never committed? — You still remove the source file and check retention. A completion can persist in local history and in the provider log.",
+      "What fixture pattern should replace it? — A generator with a reserved test prefix that scanners allow, plus review that rejects production-shaped values."
+    ]
+  },
+  {
+    "id": "ai-056",
+    "topicId": "ai",
+    "title": "Caps on output tokens",
+    "prompt": "How do you set a completion cap so an extraction call cannot consume the window or return a truncated clinical object?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "tokens",
+      "extraction",
+      "cost"
+    ],
+    "spokenAnswer": "The context window counts input and output together. I set a max output that is large enough for the schema and small enough that a runaway completion cannot dominate the bill or the latency. For extraction, that cap is tight, because the honest answer is a small JSON object. If the provider stops because it hit the cap, I treat the body as a failure. I do not parse a truncated object and I do not persist a half excerpt as if it were the section.\n\nI reserve that output budget before I decide how much evidence to attach, so the input cannot crowd out the answer. A truncated JSON retry once is reasonable. A loop that raises the cap until something parses is how a simple lookup becomes an expensive incident. If the excerpt cannot fit, the tool should return a pointer to the section, not a longer and longer generation.",
+    "explanation": "Max output tokens is both a cost control and a correctness control. Without it, a model that starts to narrate can run to the window limit, you pay for every token, and the client waits. With a cap that is too low, you slice the JSON and a naive parser drops the found flag or keeps a broken string. The host has to know the stop reason. Finish-reason length is an error for this feature.\n\nSize the cap from the schema: ids, a bounded excerpt, and a boolean do not need thousands of tokens. Put the bound in configuration next to the prompt version so a change is visible. When you build the input, subtract the cap from the window and from the price estimate. Log output tokens and the finish reason on the span.\n\nOn a length stop, discard the partial body, record the failure, and either retry once with the same cap if the failure was a transient ramble or return a tool error. Do not raise the cap dynamically based on the model's request. Do not show the partial JSON in a regulated UI. If users truly need a long draft, that is a different feature with a different cap, a different budget, and no schema that a service will deserialize into a record.",
+    "followUps": [
+      "How should the host treat a finish reason of length? — As a failed extraction. Discard the partial body instead of deserializing it.",
+      "How do you pick the number? — From the schema's worst case, plus a small margin, and keep it in config beside the prompt version.",
+      "Why subtract the cap from the input budget? — Input and output share the window. Evidence that fills the window leaves no room for a complete object."
+    ]
+  },
+  {
+    "id": "ai-057",
+    "topicId": "ai",
+    "title": "Embedding model upgrades",
+    "prompt": "What do you have to rebuild when you change embedding models, and how do you cut over without mixing two vector spaces?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "embeddings",
+      "reindex",
+      "retrieval"
+    ],
+    "spokenAnswer": "Vectors from the old model and the new model are not comparable. I do not write new vectors into the same column and hope cosine still means something. I add a new column or a new index, embed the corpus with the new model, and embed queries with that same model. I run the golden set against the new index before traffic moves.\n\nDuring the overlap I can dual-read if I need a fallback, but each read uses one space. When the new index is accepted, queries flip and the old column stays only until rollback is no longer the plan. Chunk metadata records the embedding model version so a stray row is obvious. A query-time flag that mixes the two is a defect, not a migration strategy.",
+    "explanation": "An embedding upgrade is a data migration. The model defines the geometry. Cosine distance across geometries is noise, and it will surface as bizarre neighbors that are hard to debug if you do not know the rows are mixed. Plan it as a rebuild: new column, backfill job with a recorded model id, validation, cutover, drop.\n\nBackfill in batches, with the same redaction and tenant rules as the original ingest. Do not take the outage as a chance to include ticket text you previously excluded. Measure recall on the golden questions against the new index while the old one still serves users. Cut over by configuration, tenant by tenant if the corpus is large, and watch retrieval latency and empty-result rate.\n\nRollback is the old column plus the old query model, which you can do only if you did not overwrite in place. Record the embedding model next to the chat model in the audit of a validated feature. Changing it is a change-control event when retrieval grounds a GxP workflow, because the context that reaches the generator has changed even if the prompt text has not. After cutover, fail any row whose model id does not match the query model rather than scoring it anyway.",
+    "followUps": [
+      "Why is an in-place overwrite a bad cutover? — You lose the rollback geometry, and any query during the job mixes old and new vectors.",
+      "What metadata makes a mixed row obvious? — The embedding model id stored on the chunk, checked against the model id of the query.",
+      "Why is this a change-control item for a validated assistant? — The retrieved context changes, so the grounded behavior can change even when the prompt is byte-for-byte the same."
+    ]
+  },
+  {
+    "id": "ai-058",
+    "topicId": "ai",
+    "title": "A connection string pasted into chat",
+    "prompt": "A developer pastes a production connection string into a Cursor chat to ask why a query is slow. What should happen next?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "secrets",
+      "cursor",
+      "incident-response"
+    ],
+    "spokenAnswer": "The secret is burned. I would have the developer stop, rotate the password or the key in that connection string, and assume the chat provider and the local transcript have seen it. I would search the repo, the tickets, and the logs for the same string in case this was not the first paste. The performance question can be answered from a sanitized query plan and a schema, which is what should have been pasted.\n\nThen I look at why the paste was easy. Production connection strings should not be in a file on the laptop in a form you can copy into a chat. They belong in a vault, with the app taking them at runtime. The editor is not a place we debug production credentials. I would rather the client had blocked the paste. Since it did not, rotation is the control that still works.",
+    "explanation": "Clarify: I ask which environment the string opens, whether it was a password or a managed-identity hint, who has used the chat since, and whether workspace logs or a shared transcript captured it. I ask if the database audits a login we can watch.\n\nHypotheses: The developer copied appsettings from a server. The IDE sent the prompt to a hosted model. A local history file still has it. The same secret is reused in a lower environment. No client-side secret scanning is enabled for the chat box.\n\nDiagnostics: I identify the secret type and rotate it first if production is exposed; investigation does not delay rotation. I check database audit for unfamiliar clients. I scan git, chat exports, and support tickets. I review the IDE privacy and logging settings on that machine. I look for the secret in our own redaction logs, which would mean we stored it before redacting.\n\nFix: Rotate and invalidate the old secret. Confirm the app picks up the new value from the vault. Purge local transcripts where the product allows it, and open the provider retention process if the contract gives you one. File the incident at the severity your policy sets for a production credential in an unmanaged tool. Answer the original performance question with a redacted plan.\n\nPrevention: Secrets come from a vault or user-secrets, not from a copied production file. Client-side scanning blocks connection strings in the chat input. Pre-commit hooks catch them in repo files. The assistant workflow for performance questions has a form for query text and row counts, with no password field. Redaction in our audit logger is the backstop for our store, not the reason a paste is acceptable.",
+    "followUps": [
+      "What is the first technical action? — Rotate the secret. Searching logs does not come before invalidating a production password that just left the machine.",
+      "What should the developer have pasted instead? — A sanitized query, a schema fragment, and timings, with server names and passwords removed.",
+      "Which control stops the next paste? — Client-side detection in the chat box, plus keeping production secrets out of files on the laptop."
+    ]
+  },
+  {
+    "id": "ai-059",
+    "topicId": "ai",
+    "title": "JSON the .NET host can deserialize",
+    "prompt": "How do you bind a model JSON payload to a C# record so an extra field or a missing flag fails closed in ASP.NET Core?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "dotnet",
+      "json-schema",
+      "structured-output"
+    ],
+    "spokenAnswer": "I define a record with the fields the workflow requires, and I deserialize with System.Text.Json set to reject unmapped members. A missing found flag or an extra clinical field the model invented is an exception, not a defaulted object I quietly save. I version the record. If the schema gains a field, that is a contract change with a new prompt version, not a best-effort map.\n\nThe handler checks found before it reads the excerpt into any user-visible answer. Empty strings on a miss are valid. A populated excerpt with found false is a bug I reject. I log the parse failure's correlation id and the prompt version, not the raw body, unless the restricted audit store is the destination and redaction has already run. The golden set includes a payload with an extra property and a payload that omits the flag, and both must fail.",
+    "explanation": "Structured output at the provider is half the contract. The host is the other half. Models and proxies change, and a strict mode you thought was on can be off in one environment. Deserializing into a dictionary will accept anything and push the mess into the database. A record plus unmapped-member handling turns drift into an error you can alert on.\n\nPrefer required constructor parameters or init properties that do not default the found flag to true. Defaulting a boolean is a classic way to turn a truncated payload into a confident hit. Validate after parse: if found is true, the document id and version must be non-empty and must belong to the retrieved set; if found is false, the excerpt must be empty. That invariant belongs in code, where a unit test can hold it.\n\nKeep the DTO in the application boundary and map it into your domain type explicitly. Do not bind the model payload onto an entity you will save. Version the DTO name or a schema id in the audit row so you can see which contract produced a stored answer. When deserialization fails, fail the request. A fallback that asks the model to try again in prose reintroduces the scraping problem this design removed.",
+    "followUps": [
+      "Why is a default of true on the found flag dangerous? — A truncated or partial payload becomes a hit and the excerpt can be empty or invented.",
+      "What invariant do you check after a successful parse? — A hit has a real retrieved id and version. A miss has an empty excerpt. Anything else is rejected.",
+      "Why not deserialize into the entity you plan to save? — The model payload is untrusted input. Map a validated DTO into your model after the checks."
+    ]
+  },
+  {
+    "id": "ai-060",
+    "topicId": "ai",
+    "title": "429s and retries on the MCP host",
+    "prompt": "How should a .NET MCP server retry Azure OpenAI rate limits without stampeding, and when should it stop retrying?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rate-limits",
+      "resilience",
+      "azure-openai"
+    ],
+    "spokenAnswer": "I honor Retry-After when the provider sends it, and I add jitter so a room full of editors does not wake up on the same millisecond. I cap the attempts. A user waiting in Cursor should get a clear failure faster than a batch embedding job, which can queue and drain. I separate those budgets. Interactive search does not share an unlimited retry loop with a reindex.\n\nI use the resilience handler we already trust, Polly or the .NET HTTP resilience pipeline, on the typed client. I do not retry a 400 or a content-filter block. I do retry a 429 and a short 503, and then I open the circuit if the error rate stays high. The MCP tool returns a structured error the editor can show. It does not keep the user staring at a spinner while we hammer the deployment and worsen the limit.",
+    "explanation": "Rate limits are a normal dependency behavior, not an exception to hide in an infinite loop. Azure OpenAI signals 429 and often a Retry-After value. Sleeping that long, plus a small random jitter, is the polite client. Immediate retries from every stdio process and every web request will extend the throttle. A host-level limiter, a token bucket in front of the client, smooths the bursts you control.\n\nSplit policies by workload. Interactive tool calls: few attempts, a deadline under the editor's patience, and a typed error. Batch embedding: more attempts, a queue, and a concurrency cap that matches the deployment quota. Do not apply one policy constant to both. Never retry when the body is invalid, when authentication failed, or when a content filter blocked the call. Those will fail the same way and just cost time.\n\nSurface the failure. A tool result that says rate_limited, with no partial clinical prose, is the honest outcome. Record the attempt count and the Retry-After on the span. Alert when the circuit opens. If the budget feature is exhausted, stop retrying entirely and return the budget error; retries cannot create quota. Load-test the MCP server with a mocked 429 so the jitter and the cap stay in code review instead of being invented during an incident.",
+    "followUps": [
+      "Which status codes are worth a retry? — 429 and brief 503s, with Retry-After and jitter. Not 400s, auth failures, or content-filter blocks.",
+      "Why split interactive and batch policies? — A person in the editor needs a fast failure. A reindex can wait in a queue and should not consume the interactive quota.",
+      "What does the tool return after the cap? — A structured rate-limit error, with no partial answer presented as a procedure citation."
+    ]
+  },
+  {
+    "id": "ai-061",
+    "topicId": "ai",
+    "title": "Read tools apart from write tools",
+    "prompt": "Why would you publish read tools and write tools on separate MCP endpoints instead of one server with a large tool list?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "mcp",
+      "least-privilege",
+      "tools"
+    ],
+    "spokenAnswer": "Because the client configuration is part of the attack surface. If read and write live on one server, every engineer who attaches the helpful search server also receives the write schemas, and a confused host may offer them to the model. I publish a read endpoint that can search and fetch approved sections, and a write endpoint that can draft a change only after confirmation. Different client credentials, different scopes, different audit expectations.\n\nEveryday Cursor and Copilot setups get the read URL. The change workflow gets the write URL, and only for people in that role. A stolen or over-broad IDE config then exposes search, which is still sensitive, and does not expose approve or send. The tool list a model sees is the list we meant to attach, which also keeps unused write schemas out of the token budget.",
+    "explanation": "MCP clients advertise the tools on the servers they are configured to start. A single mega-server makes least privilege a runtime if-statement you hope every path hits. Two endpoints make it a deployment fact. The read server's identity cannot call the write methods because it does not have the credential and the methods are not registered there. That is easier to review than a shared process full of role checks you might forget on a new tool.\n\nThere is an operational cost: two deployments, two health checks, and a clear naming scheme so nobody points production at the write URL to see what happens. Pay it. Document which features use which URL. Keep the write server off developer laptops entirely if writes should happen only through the web workflow with the confirm button.\n\nToken cost improves as a side effect. Hosts that attach only the read server do not ingest create and approve schemas on every chat. Security and cost pull the same direction here. If a tool is ambiguous, classify it as a write. A tool that sends mail, changes a role, or files a record is not a read because its description says it will be careful.",
+    "followUps": [
+      "What does the everyday editor configuration include? — The read endpoint only, with a credential that cannot call the write server.",
+      "How does this help token cost as well as safety? — Write schemas are not sent on chats that were never going to write.",
+      "How do you classify a tool that mostly reads but sometimes files a record? — As a write. If it changes state or notifies someone, it belongs on the write endpoint."
+    ]
+  },
+  {
+    "id": "ai-062",
+    "topicId": "ai",
+    "title": "How long prompt logs may live",
+    "prompt": "How long should you retain assistant prompts and outputs when they might contain regulated or patient-adjacent text?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "retention",
+      "audit",
+      "phi"
+    ],
+    "spokenAnswer": "I split the record. The validation and security metadata can live on the longer clock we need to explain a release: who called, which prompt version, which model, which document versions, and the allow or deny result. The free-text prompt and the model output are different. They can contain a pasted identifier or a chunk of a procedure, so they get the shorter retention the privacy review actually approved, in a store with fewer readers, encrypted, and deleted on that clock.\n\nI do not keep raw prompts in the operational trace backend just because debugging was easier once. When a customer leaves, both layers for that tenant go, and backups have to age out under the same rule. If I cannot delete it, I should not have collected the body. A hash of the prompt is often enough to prove which text ran, without keeping the text.",
+    "explanation": "Retention is a design requirement, not a storage default. Different audiences need different artifacts. An auditor of a GxP-supporting workflow needs to know the pins and the source versions months later. A support engineer debugging yesterday's latency needs token counts and span timings. Neither audience automatically needs the full prompt, and the people who do need a body should be few and time-bounded.\n\nWrite the policy in days you can implement: for example a short window for redacted bodies and a longer window for metadata, whatever privacy and quality agreed, and test the deletion job. Do not cite a number you copied from another company as if it were a law. The obligation is to have a reason, a control, and a proof the job runs. Encrypt at rest, restrict query roles, and alert on bulk reads.\n\nProvider retention counts. If the model host keeps prompts for abuse monitoring, that period and the opt-out or enterprise terms have to match the promise you made to the customer. Turning on a consumer endpoint with a long default history is a contract problem. Tenant offboarding deletes your copies and confirms the provider's. A backup restore must not resurrect a deleted tenant's prompts into the online store. Practice that restore.",
+    "followUps": [
+      "What can you keep longer than the prompt body? — Identity, tenant, prompt version, model, document versions, decision, and token counts.",
+      "Why store a hash of the prompt in the long record? — You can show which bytes ran without retaining the text that may contain an identifier.",
+      "What has to be true of backups when a tenant is deleted? — They age out under the same rule, and a restore must not bring that tenant's prompts back online."
+    ]
+  },
+  {
+    "id": "ai-063",
+    "topicId": "ai",
+    "title": "Only the approved document version",
+    "prompt": "How do you keep an assistant from citing a draft or a superseded procedure when a newer approved version exists?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "document-control",
+      "rag",
+      "citations"
+    ],
+    "spokenAnswer": "The default retrieval filter is status approved and effective for that tenant, not the latest row someone uploaded. Each chunk carries the document id, the version, the status, and the effective date. When a new version is approved, we index it and the previous version drops out of the default filter in the same release. Drafts live in a separate status that everyday tools cannot see.\n\nThe citation shows the version, so a reviewer can tell what was quoted. A historical question has to ask for a historical version through a separate tool, and the answer labels it as historical. I do not leave old vectors in the same unfiltered pile because storage is cheap. Cheap storage is how a superseded interval keeps getting cited after the procedure changed.",
+    "explanation": "Document control already has the idea of effective versions. The index has to mirror it or the assistant becomes a side door around the controlled library. Model the states you actually use: draft, approved, superseded, retired. The search tool used by the assistant queries approved only. The transaction that marks a version effective also updates the index, or the index rebuild for that document runs in the same change and is checked before users see it.\n\nSuperseded text is not deleted on day one if investigations need it. It is excluded from the default predicate and reachable only by a tool that requires a version argument and stamps the answer as historical. That tool is not on the everyday explainer. Tests should promote a new version and prove the old wording is no longer in the default hits, even if the old wording is a closer lexical match for the question.\n\nCitations without versions are incomplete in this domain. Two sections can share a title across years. Store the version on the chunk, return it in the tool result, and require it in the schema you show the user. A nightly job that compares the index to the system of record will catch drift earlier than a customer will. If the comparison finds a draft in the approved index, disable search for that document until the reindex finishes.",
+    "followUps": [
+      "What is the default status filter? — Approved and effective for the tenant. Drafts and superseded versions are not in that predicate.",
+      "How may a historical version be quoted? — Through a separate tool that takes an explicit version and labels the answer as historical.",
+      "What test proves the cutover? — After a new version is approved, the old distinctive sentence is absent from default hits even if it matches the wording of the question."
+    ]
+  },
+  {
+    "id": "ai-064",
+    "topicId": "ai",
+    "title": "A handoff that dropped the version",
+    "prompt": "The first agent retrieved procedure version 3, and the second agent searched again and drafted from a version 4 draft. How do you stop that?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "handoff",
+      "document-control",
+      "multi-agent"
+    ],
+    "spokenAnswer": "The handoff was incomplete and the second agent was allowed to search without a version pin. I would stop the draft from going further if it has not been reviewed, and I would compare it to version 3, which is the version the first step accepted. The handoff object has to carry the document id and version as required fields. The second agent may read those sections. It may not run an unconstrained search that returns drafts.\n\nIf it believes version 3 is the wrong source, it returns an objection and a person decides. It does not quietly upgrade to whatever the index sorts first. I would add a regression case where the index contains a closer draft and the handoff names version 3, and the draft must not appear in the answer.",
+    "explanation": "Clarify: I ask whether the draft was shown to a user or written into a system, which version the task was supposed to use, and what the handoff payload actually contained. I ask whether the second role's allowlist includes search or only get-by-version.\n\nHypotheses: The handoff passed a title and omitted the version. The second agent called search and ranked a draft higher because the wording was closer to the question. The search tool's default filter includes drafts. Nobody stored the first retrieval's version on the trace, so the two steps cannot be compared.\n\nDiagnostics: I read the handoff JSON and the second agent's tool calls. I compare cited version to the version in the first tool result. I check the search predicate for status. I see whether the UI labels draft text differently. I look for a schema requirement that should have rejected a handoff without a version.\n\nFix: Quarantine the draft output. Re-run the second step with a get of version 3 only. Patch the handoff schema so version is required and read-only. Remove unconstrained search from the second role, or force its search to take the pinned version. Label any historical or draft tool so its text cannot be mistaken for the effective procedure.\n\nPrevention: The host writes the handoff and refuses to invoke the next agent when the version is missing. Golden cases include a tempting draft that must lose to the pinned version. Traces show both the handed-off version and the cited version, and an alert fires when they differ. Multi-agent designs do not get to rediscover the document if the workflow already chose one.",
+    "followUps": [
+      "What field turns the second search into a bug? — A required, read-only document version on the handoff that the next role is not allowed to replace.",
+      "What should the second agent do if it doubts that version? — Return a structured objection for a person. It should not open a draft on its own.",
+      "What regression case locks the fix? — A nearer draft exists in the index, the handoff names the approved version, and the draft text is absent from the answer."
+    ]
+  }
+]

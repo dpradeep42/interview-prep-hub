@@ -1,0 +1,1018 @@
+[
+  {
+    "id": "sd-001",
+    "topicId": "system-design",
+    "title": "Sizing a clinic portal before the boxes",
+    "prompt": "Before you draw services for a clinic portal, how do you turn a rough user story into requests per second, payload size, and storage so the design has numbers?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "capacity",
+      "back-of-envelope",
+      "healthcare"
+    ],
+    "spokenAnswer": "I size the path before I name products. Suppose 8,000 clinicians each open about 40 chart reads and 6 writes in a shift. That is 320,000 reads and 48,000 writes a day. Over 10 busy hours, about 36,000 seconds, the average is about 9 reads per second and 1.3 writes per second, and a 5 times peak is about 45 reads per second. A 40 kilobyte chart summary is under 2 megabytes per second at that peak, which is easy for the network and the number I use for Redis if I cache the hot fifth of charts. I say the assumptions out loud so we can correct the traffic before we argue about databases.",
+    "explanation": "A senior design interview is a negotiation about constraints, and numbers are how you make the constraints concrete. Start from a business quantity you can defend: daily active clinicians, visits per shift, and how many screens each visit opens. Convert that to a daily request count, divide by the busy window in seconds, then apply a peak factor. For clinic software the peak is often the first hour after morning huddle, not a smooth 24-hour average. A 5 times factor on a 10-hour window is a reasonable first guess; you replace it when you have production metrics.\n\nDo the same for bytes. A chart summary at 40 kilobytes times 45 reads per second is about 1.8 megabytes per second, roughly 15 megabits per second. That will not drive the architecture. Attachments will. If 10 percent of visits upload a 5 megabyte scanned form, 8,000 visits produce about 4 gigabytes a day and about 1.5 terabytes a year before replicas and backups. That number decides Blob Storage, not the choice between two web frameworks.\n\nWrite the result as a small table you can revisit: steady reads per second, peak reads per second, peak writes per second, p99 target, and hot-set memory. For this portal a p99 of 300 milliseconds on chart read and 800 milliseconds on save is a starting SLO. If the interviewer says the real estate is 80,000 clinicians, every box on the diagram scales by 10 and the single-database assumption probably dies. If they say 800 clinicians, you should say so and keep the design smaller. Capacity work is there to stop you drawing Kafka for a workload SQL Server can absorb in one primary.",
+    "followUps": [
+      "What do you do when the interviewer has no traffic numbers? — State a labeled assumption, show the arithmetic, and ask which figure they want changed before you add components.",
+      "Why not size from average requests over 24 hours? — Clinics are bursty. A 24-hour average hides the morning peak that actually saturates connections and the database.",
+      "Which number usually changes the storage choice? — Daily attachment bytes and retention years, not the HTML or JSON of the chart summary."
+    ]
+  },
+  {
+    "id": "sd-002",
+    "topicId": "system-design",
+    "title": "Stateless API instances behind one VIP",
+    "prompt": "Why should ASP.NET Core API instances behind a load balancer avoid storing session on the machine, and what do you keep in memory anyway?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "stateless",
+      "load-balancing",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "Any instance must be able to serve the next request, because the balancer will not promise you the same machine. I keep the chart, the session, and the idempotency record in SQL or Redis, and the access token is presented on every call. The process can still hold a short-lived memory cache, a pooled HttpClient, and the compiled EF model. Those are accelerators. If an instance dies, the user retries against another instance and loses nothing except an in-flight request. Sticky sessions hide a bug until one node is drained and a third of the users fall off.",
+    "explanation": "A load balancer spreads connections across Kestrel instances. With six instances, a user who saved a draft in the memory of instance A has a five-in-six chance of hitting a different instance on the next POST. Sticky cookies, or ARR affinity on App Service, pin that user to A and make the fleet look healthy in a demo. They also defeat draining: a deployment that stops A drops every user stuck to it, and a hot user on A cannot be rescued by the idle capacity on B through F.\n\nPut durable state where every instance can see it. Authentication cookies that ASP.NET Core issues should be protected with keys shared through the Data Protection API, backed by Redis, blob storage, or a shared directory, or the next instance cannot decrypt the cookie. Server-side session, if you still have it, belongs in IDistributedCache. Shopping-cart style drafts for a chart go in SQL with a rowversion. Do not invent a private dictionary keyed by user id inside a singleton.\n\nLocal memory is still useful and still safe when losing it only costs a cache miss. IMemoryCache for a formulary entry, the singleton EF compiled model, and SocketsHttpHandler connection pools are per process on purpose. Size the fleet from concurrent requests, not from sticky user counts. If one chart read takes a connection for 50 milliseconds, one instance at 100 concurrent requests does about 2,000 reads per second of compute-wait capacity. You add instances when concurrency, CPU, or pool waits say so, and you remove them without a migration of session.",
+    "followUps": [
+      "When is a sticky session still justified? — A legacy screen that stores a large wizard only in process memory, and only until that wizard is moved to a shared store.",
+      "What breaks first if Data Protection keys are per machine? — The auth cookie or antiforgery token decrypts on one instance and fails on the others, so users look randomly signed out.",
+      "Does stateless mean no in-process cache? — No. It means a miss or a dead process is recoverable. The cache is an optimization, not the system of record."
+    ]
+  },
+  {
+    "id": "sd-003",
+    "topicId": "system-design",
+    "title": "Vertical scale versus more instances",
+    "prompt": "A chart API on two cores is at 70 percent CPU at peak. How do you decide between a bigger machine and more instances, and what does not scale either way?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "scalability",
+      "capacity",
+      "tradeoffs"
+    ],
+    "spokenAnswer": "I scale out when the work is stateless and the bottleneck is CPU on the web tier. Two more instances of the same size give me failure isolation and a path to roll a deploy one node at a time. I scale up when one process needs more RAM for a cache, or SQL Server is the thing that is actually busy, because a second API instance will not make a saturated database faster. Locks, a single-threaded sequencer, and a primary key that every write hits do not improve just because the VM is larger. I would rather add a second 2-core instance than jump to 8 cores if the profile is ordinary request handling.",
+    "explanation": "Vertical scale means a bigger box: more cores, more RAM, faster disks. It is operationally simple. One ASP.NET Core process on 8 cores can take more concurrent chart reads, and a SQL primary often has to grow this way because there is only one writer. The ceiling is the largest SKU you are willing to pay for, and a single machine is still one failure domain. A 16-core VM that reboots takes the whole API with it.\n\nHorizontal scale means more copies behind a balancer. It works when a request does not need affinity and the downstream store can absorb the extra connections. Six API instances with a SQL pool of 50 each open up to 300 sessions. If Azure SQL is capped at a worker count that starts queuing at 200 active requests, the extra instances pile up pool waits and p99 gets worse. The rule I use: scale the tier that is busy. If API CPU is 70 percent and SQL CPU is 20 percent with no lock waits, add API instances. If SQL CPU is 80 percent, a bigger API tier is how you DDoS your own database.\n\nSome costs do not move. A hot row, such as a single counter of \"visits today\" updated by every request, serializes on one lock whether you have 2 cores or 20 instances. A GUID clustering key that splits pages gets worse as insert rate climbs. Call those out as design problems, not capacity problems. For this chart API I would add instances up to the point the database connection budget is half used, and I would keep each instance small enough that losing one drops about 25 percent of capacity, not 100 percent.",
+    "followUps": [
+      "Why can more API instances make latency worse? — Each one holds database connections and cache clients. Past the database worker limit, requests wait in pools instead of running.",
+      "When do you prefer a bigger SQL SKU over a read replica? — When the pain is write CPU, locks, or a single query plan, not read volume you can safely serve slightly stale.",
+      "What failure property do you lose by only scaling up? — There is still one machine. A reboot, a bad deploy, or a host failure takes the whole service down."
+    ]
+  },
+  {
+    "id": "sd-004",
+    "topicId": "system-design",
+    "title": "Separate the read path from the write path",
+    "prompt": "On a whiteboard, how do you describe the read path and the write path of a chart API, and which path are you willing to make slightly stale?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "read-path",
+      "write-path",
+      "consistency"
+    ],
+    "spokenAnswer": "The write path is the one that must not lose a medication order: API, a transaction on the primary, an audit row in that same transaction, then an outbox row for anything that happens after the commit. The read path is the chart timeline: it can come from a cache or a replica and be a second or two behind. I will not serve the acknowledgement of the save from a replica. The clinician who just clicked Save must read their own write from the primary or from a cache they invalidated. A timeline opened by a colleague can tolerate a short lag. Those are different promises, and I say both numbers.",
+    "explanation": "Most systems that feel complicated are two pipelines drawn as one. The write path protects correctness. For a chart save that is an ASP.NET Core request, a single SQL transaction that updates the clinical row, inserts the audit record, and inserts the outbox message. The transaction commits on the primary. Only then do I return 200. If I return success before the commit, a crash lies to the clinician. Typical budget: 800 milliseconds at p99, including a round trip of a few milliseconds to SQL in the same region.\n\nThe read path protects throughput and latency. A chart opened for review is a GET that may hit Redis and then a read replica. A 1 to 2 second replica lag is acceptable for a colleague's view and unacceptable for the save response. I separate them in the API: the POST returns the new rowversion from the primary, and a following GET that passes that version either hits the primary or waits until the cache key matches. GETs without that version use the replica.\n\nDraw the paths with their budgets. Read p99 300 milliseconds, cache hit ratio target 80 percent on the hot ward, write p99 800 milliseconds, audit completeness 100 percent of committed writes. Do not put a message broker on the write path of the acknowledgement. The broker is how pharmacy finds out after the commit, and pharmacy is allowed to be seconds behind as long as the order is durable. If someone asks you to \"just use the queue for the save,\" they have collapsed the two paths and given the clinician an asynchronous maybe.",
+    "followUps": [
+      "Which response must come from the primary? — The response to the save itself, and any immediate read that has to show the row the user just wrote.",
+      "Where does the audit row sit? — Inside the same transaction as the clinical write, so a committed order cannot exist without a committed audit record.",
+      "What is a reasonable lag for a colleague's timeline? — On the order of one or two seconds from replica or projection lag, stated as a product decision, not an accident."
+    ]
+  },
+  {
+    "id": "sd-005",
+    "topicId": "system-design",
+    "title": "Cache-aside and who fills the miss",
+    "prompt": "Explain cache-aside for a formulary document in Redis, including who fills a miss and what you do on an update so readers do not keep a stale copy forever.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "caching",
+      "redis",
+      "cache-aside"
+    ],
+    "spokenAnswer": "The API looks in Redis first. On a hit it returns the formulary document. On a miss it reads SQL, stores the value with a TTL, and returns it. The database is the source of truth, not Redis. When a pharmacist publishes a new version I delete the key, or I write the new version through, in the same change that commits the row. A 10 minute TTL is only a backstop in case the delete is lost. I do not update the cache and the database as two independent writes and hope they match. For a drug recall, a TTL is too slow: the publish path must invalidate immediately.",
+    "explanation": "Cache-aside means the application owns the protocol. Redis does not know how to query SQL Server. A GET checks the key formulary:{tenantId}:{drugId}. A hit at a few milliseconds is the common case. A miss pays the SQL read, then SET with a TTL. For a 20 kilobyte document and a 90 percent hit ratio, a peak of 200 reads per second becomes about 20 SQL reads per second, which is the point of the cache.\n\nThe dangerous moment is the update. Two naive writes, one to SQL and one to Redis, drift when the process crashes between them. Prefer one of two patterns. Delete the key after the SQL commit, so the next reader fills the miss from the new row. Or write the new value to Redis only after the commit, and accept a race where a reader refills the old value a moment later; the TTL or a version check cleans it up. A version check is stronger: the cache value carries the rowversion, and a reader that sees an older version treats it as a miss.\n\nTTL is not an invalidation strategy. Ten minutes of a recalled interaction circulating to 8,000 clinicians is a clinical defect, not a performance tuning choice. Use TTL so abandoned keys expire and so a missed delete heals. Use an explicit delete or version bump for correctness. Also set a maximum size. Fifty thousand hot keys at 20 kilobytes is about 1 gigabyte before Redis overhead. If the working set does not fit, you are caching the cold tail and the hit ratio will disappoint you.",
+    "followUps": [
+      "Why is the database still the source of truth? — Redis can be flushed, evicted, or rebuilt. A committed SQL row must be enough to refill every key.",
+      "What is wrong with a long TTL and no delete? — Correctness waits on the clock. A recall or a dose-form change stays invisible until the key expires.",
+      "How big is the hot set in this example? — About 1 gigabyte for 50,000 documents at 20 kilobytes, before Redis object overhead and replication."
+    ]
+  },
+  {
+    "id": "sd-006",
+    "topicId": "system-design",
+    "title": "SLI, SLO, and the monthly error budget",
+    "prompt": "What is the difference between an SLI, an SLO, and an error budget for a chart API, and how would you spend that budget on purpose?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "slo",
+      "error-budget",
+      "reliability"
+    ],
+    "spokenAnswer": "The SLI is the measurement: the fraction of chart GETs that return in under 300 milliseconds and are not a 5xx. The SLO is the target: 99.9 percent of those requests over a calendar month. The error budget is what 0.1 percent means in time or in failed requests. In a 30-day month, 99.9 percent leaves about 43 minutes of unavailability, or about one failed or slow request in a thousand. I spend that budget on deploys, experiments, and failover tests. When the budget is gone, I stop shipping risk and I fix reliability. I do not pick 99.99 percent because it sounds serious.",
+    "explanation": "An SLI is a ratio you can compute from telemetry. For this API a useful one is good chart reads divided by all chart reads, where good means HTTP status below 500 and server duration at or under 300 milliseconds. Client disconnects and 400s from a bad query are a product argument: I usually exclude caller errors from the availability SLI and track them on a separate quality SLI so a buggy client cannot burn the budget.\n\nAn SLO is the line you promise internally. 99.9 percent is about 43 minutes a month, because 30 days times 24 hours times 60 minutes times 0.001 is 43.2 minutes. It is also one bad request per thousand. At 45 reads per second peak you have little time to notice, so the alert is on burn rate: 2 percent of the monthly budget consumed in one hour means you are on pace to empty it in two days. Page on a fast burn. Ticket on a slow burn.\n\nThe budget is a release tool. A canary, a schema migration, and a game-day failover are supposed to consume some of it. If you have spent 40 of the 43 minutes by the 20th, the remaining changes that month should be mitigations, not features. Picking 99.99 percent, about 4 minutes a month, forces multi-region active-active and a much higher bill. I would not accept that target unless the clinical safety case or the contract names it. Write the SLO next to the design. A cache and a replica are how you intend to meet 300 milliseconds, and the budget is how you know the design is actually working.",
+    "followUps": [
+      "Why alert on burn rate instead of a single failed request? — One failure is noise. A burn rate tells you whether this hour threatens the 43 minute monthly budget.",
+      "What does 99.99 percent change about the design? — You get about 4 minutes a month, so a single-region reboot no longer fits and the cost jumps.",
+      "Should a caller's 400 burn the availability SLO? — No. Track caller errors separately so a bad client cannot exhaust the budget you use for deploys and failovers."
+    ]
+  },
+  {
+    "id": "sd-007",
+    "topicId": "system-design",
+    "title": "A one-page capacity worksheet",
+    "prompt": "Write a one-page capacity worksheet for a clinic portal and explain which figure would force you to abandon a single SQL primary.",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "capacity",
+      "back-of-envelope",
+      "sql-server"
+    ],
+    "spokenAnswer": "I write the assumptions, the arithmetic, and the decision threshold on one page so a reviewer can attack the numbers instead of the drawing. At 8,000 clinicians the primary is fine. At 80,000 clinicians the read rate and the connection count are why I add replicas or a cache before I shard. The worksheet is the design. The boxes come after someone agrees with the page.",
+    "explanation": "Approach: keep every input on its own line so a change to peak factor or payload recomputes cleanly. Separate reads from writes. Compare peak SQL reads, after cache, with what one primary can do. A single modern SQL primary can often serve a few thousand simple point reads per second; it cannot also absorb an unbounded fan-out of API connections or a reporting scan.\n\nThe threshold I use on this page: if peak primary reads after cache exceed roughly 2,000 per second, or peak write transactions exceed a few hundred per second of multi-row clinical saves, I stop promising one primary with no read offload. Connection math matters as much as queries. Eight API instances times a pool of 100 is 800 sessions, which is already a large active set for a modest Azure SQL SKU. I would rather cap pools at 40 per instance and add a replica than discover the worker limit in production.\n\nStorage is the other fork. One and a half terabytes a year of attachments is a blob concern, not a row concern. Audit rows at 2 kilobytes times 12 million a year are about 24 gigabytes a year and do fit in SQL if they are partitioned and not scanned for fun. The worksheet's job is to show which of those statements is true for the numbers in front of us, and to name the first scale step: cache, then replica, then a dedicated database for the largest tenant, and only then sharding.",
+    "code": "Clinic portal, first-pass capacity\nAssumptions\n  daily active clinicians        8,000\n  chart reads per clinician      40\n  writes per clinician           6\n  busy window                    10 hours = 36,000 s\n  peak factor                    5x\n  chart summary                  40 KB\n  cache hit ratio, target        80%\nArithmetic\n  reads/day                      320,000\n  average reads/s                8.9\n  peak reads/s                   45\n  peak bytes/s                   45 * 40 KB = 1.8 MB/s\n  peak SQL reads/s after cache   45 * 0.20 = 9\n  writes/day                     48,000\n  peak writes/s                  about 7\nDecision\n  single primary                 yes at these rates\n  reconsider                     peak SQL reads > 2,000/s\n                                 or API pools * instances > SQL worker budget\n                                 or one tenant > 30% of writes",
+    "codeLanguage": "text",
+    "followUps": [
+      "What changes on the page if the cache hit ratio is 50 percent instead of 80? — Peak SQL reads rise from about 9 per second to about 22, still fine, but Redis memory and miss latency become the next review item.",
+      "Why cap the connection pool in the decision line? — Eight instances times 100 connections is 800 sessions, which can exhaust a small SQL SKU even when query rate looks low.",
+      "Which growth step comes before sharding? — A cache, a read replica, and a dedicated database for a tenant that exceeds about 30 percent of writes."
+    ]
+  },
+  {
+    "id": "sd-008",
+    "topicId": "system-design",
+    "title": "Production is still one virtual machine",
+    "prompt": "The clinic portal's production API, Redis, and SQL Server all run on one virtual machine. Morning traffic is fine until that host reboots. How do you untangle it?",
+    "difficulty": "beginner",
+    "type": "scenario",
+    "tags": [
+      "availability",
+      "capacity",
+      "scenario"
+    ],
+    "spokenAnswer": "One host is a 100 percent outage every time it patches, and it will patch. I would split the failure domains first: a managed SQL service, a small Redis, and two API instances behind a load balancer, even if each API is only two cores. I would not start by sharding. The current peak is small. The defect is that maintenance and a single disk take the clinic dark for the whole reboot.",
+    "explanation": "Clarify: I ask how often the host reboots, how long the outage lasts, whether backups exist and have ever been restored, and what the real peak requests per second are. I ask if the VM is also the jump box and the reporting server. I want the last restore time in minutes, not a claim that backups are enabled.\n\nHypotheses:\n- Patch or host maintenance reboots the only API and the only database together, so the outage is the whole stack.\n- Disk or memory pressure on the shared box stalls SQL and Kestrel at once, which looks like an application hang.\n- Backups are file copies on the same disk, so the failure that eats the VM eats the backup too.\n\nDiagnostics: Match reboot events in the guest and the hypervisor to the downtime on the status page. Confirm there is one A record and one SQL instance. Check backup location: if the .bak files live on the same volume, say so. Capture CPU, disk queue, and SQL wait stats for a morning peak so the rebuild is sized from data. A 10 minute outage on a 99.9 percent SLO is a quarter of the 43 minute monthly budget, so two patch Tuesdays already consume the month.\n\nFix: Move SQL to a managed instance with automated backups in another storage domain, with a tested restore. Run two API instances behind a balancer, stateless, with shared data-protection keys. Put Redis on its own small instance or a managed cache, and treat it as disposable. Keep the SKUs modest. Two 2-core API nodes plus a general-purpose SQL database meets a 45 read-per-second peak. Do this before adding a queue or a second region.\n\nPrevention: A monthly restore drill timed in minutes, an SLO that counts maintenance, and a rule that the API tier and the data tier do not share a reboot domain. Patch one API instance at a time and prove the other is serving before you touch it.",
+    "followUps": [
+      "Why not shard to fix this? — The peak is small. Sharding adds failure modes and does not give you a second copy of the only database.",
+      "What do you measure on the restore drill? — Wall-clock minutes from decision to a query that returns a known patient row, plus whether the backup was actually off the box.",
+      "How much of a 99.9 percent budget does one 10 minute reboot use? — About 10 of the 43 minutes in a month, so a single host cannot absorb ordinary patching."
+    ]
+  },
+  {
+    "id": "sd-009",
+    "topicId": "system-design",
+    "title": "Consistent hashing when a cache node leaves",
+    "prompt": "You have eight Redis nodes sharded by key. What fraction of keys should move when you add a ninth, and why is ordinary modulo hashing the wrong tool?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "consistent-hashing",
+      "redis",
+      "caching"
+    ],
+    "spokenAnswer": "With consistent hashing, adding a ninth node should move about one ninth of the keys, roughly 11 percent, onto the new node. The other keys stay put. Ordinary modulo hashing, key hash mod N, moves almost every key when N changes from 8 to 9, because almost every remainder changes. That is a full cache flush disguised as a scale-out, and the database eats the stampede. I use virtual nodes, on the order of 100 to 150 per physical node, so one hot formulary key does not land alone on a single unlucky server.",
+    "explanation": "A hash ring maps each key to a position on a circle, and the key is owned by the next node clockwise. When a node joins, it takes only the arc between its predecessor and itself. In a balanced ring that arc is about 1/N of the keys. Going from 8 to 9 moves about 11 percent. When a node dies, its arc falls to its successor, again about 12.5 percent of keys for an 8-node ring, not 100 percent. Those misses are a cold start for one slice, which SQL can survive if you have single-flight on the hot keys.\n\nModulo hashing does not have that property. If the slot is hash(key) mod 8, changing the divisor to 9 reassigns 8/9 of the keys. Every API instance then misses, and a 90 percent hit ratio becomes a 10 percent hit ratio for the time it takes to refill. At 45 reads per second that is only unpleasant. At 2,000 reads per second it is an incident.\n\nVirtual nodes fix balance. One point per physical node makes the arcs uneven, and a popular drug's key can sit on a small node that then runs hot. Placing 100 to 150 points per node on the ring keeps the arcs close in size. The client or a proxy such as Redis Cluster maintains the map. Do not build this yourself on day one if a managed cache with a single endpoint meets the memory target. Consistent hashing is the answer when one Redis process no longer holds the working set, which in the formulary example starts to matter around a few gigabytes of hot documents plus overhead, not at 200 megabytes.",
+    "followUps": [
+      "What fraction of keys move when one of eight nodes fails? — About one eighth, the arc that node owned. The successor serves them until the node returns or you rebalance.",
+      "Why add virtual nodes instead of one point per server? — One point leaves uneven arcs, so one physical node can own far more than its share of hot keys.",
+      "When would you refuse to shard Redis at all? — When the hot set fits in one managed instance with room for failover, because a cluster is extra failure modes you do not need yet."
+    ]
+  },
+  {
+    "id": "sd-010",
+    "topicId": "system-design",
+    "title": "A stampede when a hot key expires",
+    "prompt": "Four thousand clinicians can request the same formulary document in the second its Redis key expires. What happens to SQL, and how do you collapse that burst?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "cache-stampede",
+      "redis",
+      "single-flight"
+    ],
+    "spokenAnswer": "Without protection, all 4,000 requests miss, and all 4,000 run the same SQL query in the same second. I collapse them with a single-flight lock: one request rebuilds the key, the others wait a few tens of milliseconds and then read Redis. I also jitter the TTL so a whole class of keys does not expire on the same second, and I refresh a hot key before it expires if it is being read constantly. The database should see one read, not four thousand.",
+    "explanation": "A stampede is a thundering herd on a cache miss. The key formulary:{tenant}:acetaminophen had a 10 minute TTL, it expires at 08:00:00, and morning rounds all open the same order set. Cache-aside as drawn in a textbook fans every miss out to SQL. Four thousand identical queries, even cheap ones, burn connections and can stall unrelated chart reads that need the same pool.\n\nSingle-flight means the miss path takes a short lock named after the key. In one process a SemaphoreSlim per key is enough. Across instances the lock is a Redis SET NX with a 2 second expiry so a crashed owner does not hold it. The winner reads SQL and sets the value. The losers wait about 50 milliseconds and GET again, repeating a few times before they give up and read SQL themselves. That escape hatch matters: a lock that never releases is an outage.\n\nTwo cheaper defenses belong with the lock. Jitter the TTL by plus or minus 10 percent so 50,000 keys do not expire on a minute boundary. For a key you already know is hot, refresh ahead: if the remaining TTL is under a minute and you just served a hit, one background refresh resets it. Do not refresh ahead on the cold tail or you pin memory. Measure the collapse. A good morning shows one SQL query for that drug and a Redis GET rate of 4,000. A bad morning shows thousands of SQL queries and pool waits. The lock is per key, not global, or one cold drug blocks the whole formulary.",
+    "followUps": [
+      "Why must the Redis lock expire on its own? — If the winner crashes after SET NX and before releasing, a lock with no TTL leaves every clinician waiting on a key nobody will fill.",
+      "What does TTL jitter change? — Keys that were written together stop expiring together, so a deploy that warms the cache does not schedule the next stampede.",
+      "When should losers stop waiting and hit SQL? — After a few short waits, on the order of a couple of hundred milliseconds, so a stuck rebuild cannot freeze the request."
+    ]
+  },
+  {
+    "id": "sd-011",
+    "topicId": "system-design",
+    "title": "A primary and asynchronous read replicas",
+    "prompt": "When would you put chart timeline reads on an asynchronous SQL replica, and how do you stop a clinician from missing the order they just saved?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "replication",
+      "read-replica",
+      "consistency"
+    ],
+    "spokenAnswer": "I use an async replica for reads that can be a second or two old: a colleague opening a timeline, an inspector report, a ward list. I do not use it for the GET that follows the caller's own POST. That request carries the new rowversion and reads the primary, or it reads a cache entry written only after the primary commit. Async replication means the replica applies the log after the primary has already acknowledged the write. If the primary dies, the last second or two may be missing. That lag is the cost of not putting replica latency on the save path.",
+    "explanation": "SQL Server availability groups and Azure SQL geo-replicas and read scale-out all share this shape. The primary commits, sends the log, and the secondary hardens and redos it later. Commit on the primary does not wait, so save latency stays a few milliseconds inside the region instead of a cross-country round trip. The replica is usually under a second behind and sometimes many seconds behind during index maintenance or a large batch.\n\nRead-your-writes is the product rule that makes replicas safe. After POST /orders returns version 19, the client's next GET includes that version. The API routes versioned reads to the primary for a short window, or it checks the replica's last hardened LSN and falls back to the primary if the replica is behind that version. Unversioned reads, which are most of the 45 per second, go to the replica. A simple cookie that says \"this user wrote in the last 5 seconds\" is a coarser version of the same idea and is good enough for many screens.\n\nDo not point reporting and the timeline at the primary \"just in case.\" A 2-year audit extract will evict the buffer pool and slow every save. Give the inspector the replica, and give the replica a lag metric you alert on, for example redo queue over 5 seconds for the timeline and over the RPO for failover. Failover is a different decision from read scale-out. A replica you are allowed to read can be too far behind to promote if your recovery point objective is 15 minutes and the redo queue is 20. Say both uses out loud so you do not conflate them.",
+    "followUps": [
+      "What does asynchronous commit buy you on the save path? — The primary acknowledges without waiting for the other region or the other replica, so a save stays inside your local latency budget.",
+      "How does the client tell you it needs its own write? — It sends the rowversion or etag from the POST, and the API reads the primary until that version is visible.",
+      "Why must a reporting query stay off the primary? — A large scan evicts cached chart pages and adds lock and I/O pressure to the same database that must commit orders."
+    ]
+  },
+  {
+    "id": "sd-012",
+    "topicId": "system-design",
+    "title": "Idempotency keys on creates",
+    "prompt": "A clinician's browser retries a POST that creates a medication order. How do you design the idempotency key so the retry does not create a second order?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "idempotency",
+      "http",
+      "writes"
+    ],
+    "spokenAnswer": "The client sends an Idempotency-Key that it generated once per click, a random 128-bit value, and it reuses that same key on every retry of that click. I store the key, a hash of the body, and the response in the same transaction as the order. A retry with the same key and the same body returns the stored response and does not insert again. The same key with a different body is a 422, because I will not silently apply a different dose. The key lives at least 24 hours, which covers a laptop that sleeps and retries, and it is scoped to the tenant and the user so two clinics cannot collide.",
+    "explanation": "HTTP retries are normal. The browser times out at 15 seconds, the gateway times out, the user double-clicks. If POST /orders inserts every time, you get two orders for the same patient and the pharmacy fills both. Uniqueness on the clinical slot helps some cases. It does not help two legitimate different orders that happen to look similar. The idempotency key is the client's name for one intended operation.\n\nThe store is a table: tenant id, user id, key, request hash, status code, response body, created time. The first request inserts that row and the order row in one transaction. A duplicate key violation means someone else, usually the retry, won the race. That request loads the stored hash. Match means return the stored status and body, including the original 201 and the order id. Mismatch means the client reused a key for a new payload, which is a client bug, and I return 422 rather than guess. Do not run the insert and then write the key. A crash between them leaves an order with no memory, and the retry creates another.\n\nScope and lifetime are part of the design. A key is unique per tenant and user, not globally, and it is not the patient id. Keep the row for 24 hours or for however long a client is allowed to retry, then purge. Store only what you must replay. If the response contains PHI, the idempotency table is in the same compliance boundary as the order table, encrypted and access-controlled. Tell the client the contract: send the header, reuse it on retry, generate a new one for a new clinical intent. A key derived only from patient plus drug is wrong, because a second intentional dose later in the day would be swallowed.",
+    "followUps": [
+      "Why hash the body instead of trusting the key alone? — A reused key with a different dose must not replay the first order or overwrite it. The hash makes that conflict visible.",
+      "Why is the key stored in the same transaction as the order? — A crash between the two writes either loses the order's memory or loses the order. One commit keeps them together.",
+      "What is a bad key derivation? — Patient plus drug code. A later, intentional second order for the same drug would be treated as a retry and dropped."
+    ]
+  },
+  {
+    "id": "sd-013",
+    "topicId": "system-design",
+    "title": "Cursor pages instead of deep offsets",
+    "prompt": "An audit grid offers page 400 at 50 rows a page. Why does OFFSET 19950 become the wrong design, and what keyset cursor do you return instead?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "pagination",
+      "keyset",
+      "sql-server"
+    ],
+    "spokenAnswer": "OFFSET 19950 still makes SQL Server find and discard the first 19,950 rows before it returns 50. The cost grows with the page number, so the grid gets slower as the user goes deeper, and a row inserted at the top shifts every later page. I order by occurred-at descending and then by a unique id, and I return an opaque cursor that encodes the last row's timestamp and id. The next query is a seek: rows strictly before that pair, fetch 51 so I know whether another page exists. Page 400 costs the same as page 1.",
+    "explanation": "Offset pagination is easy to write and fine for the first few pages of a small table. It is the wrong contract for an audit log that will hold tens of millions of rows. The engine still walks the index from the start, skipping the offset, unless the plan can do something unusually clever, which you should not bet on. Users also see duplicates and gaps. If a new audit row lands while they are on page 3, every subsequent offset shifts by one and a row appears twice or vanishes.\n\nA keyset page, sometimes called a cursor or seek pagination, starts where the last page ended. The index is (TenantId, OccurredUtc DESC, AuditId DESC). The query says TenantId equals this clinic and the pair (OccurredUtc, AuditId) is less than the cursor pair, order by those columns, fetch 51 rows. Fifty are the page. The extra row is how you set hasMore without a separate COUNT, which on a large audit table is its own expensive scan. The cursor you hand the client is opaque, base64 of the two values plus a hash of the filter. Opacity lets you change the index without breaking clients. The filter hash means a user who changes the date range cannot resume the old cursor and see a misleading page.\n\nYou give up random access to page 400. That is acceptable. An auditor does not want page 400. They want the next 50 older than the row on the screen, or a filter by patient, actor, and day. Offer those filters, each backed by a seekable index, and keep offset only if a product requirement truly needs a page number on a small result set under a few thousand rows. State the bound. Past offset 1,000 I would rather change the UI than tune the skip.",
+    "followUps": [
+      "Why fetch 51 rows when the page size is 50? — The extra row tells you there is another page without running a COUNT over the filtered audit set.",
+      "Why must the sort include a unique id? — Timestamps collide. Without AuditId as a tie-break, a cursor can skip or repeat rows that share OccurredUtc.",
+      "What belongs inside the opaque cursor? — The sort keys of the last row and a hash of the active filter, not a raw page number and not any clinical free text."
+    ]
+  },
+  {
+    "id": "sd-014",
+    "topicId": "system-design",
+    "title": "How far to isolate each clinic tenant",
+    "prompt": "A product hosts about 200 small clinics and 12 large health systems. Which tenant isolation options do you put in front of them, and what does each one cost?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "multi-tenancy",
+      "isolation",
+      "sql-server"
+    ],
+    "spokenAnswer": "I offer three levels and I do not pretend they cost the same. Small clinics share tables with a TenantId column, a global query filter, and row-level security as a backstop. A large health system that contracts for its own blast radius gets its own database. A few that need a harder boundary get their own cell later. Two hundred databases for 200 tiny clinics would waste money and exhaust connection pools. One shared database for a health system that is 30 percent of traffic lets them stall everyone else.",
+    "explanation": "Shared tables are the cheapest. Every row carries TenantId, EF Core applies a global query filter, and SQL Server row-level security is there so a missed filter in a raw report still returns nothing. Migrations are one script. The costs are noisy neighbors, a bug that drops the predicate, and a backup that contains every clinic. I would put the 200 small clinics on a handful of pooled databases, for example four databases of about 50 clinics, so one pool is not a single point of failure and a restore is not 200 tenants wide.\n\nDatabase-per-tenant is the step up. You get an independent backup, an independent SKU, and a clearer story for a customer who asks where their PHI lives. You pay with migration fan-out, 12 connection strings instead of one, and a pool per database on every API instance. Twelve dedicated databases times eight instances times a pool of 20 is 1,920 potential sessions if you are careless. Cap it. Schema-per-tenant sits in between and I usually skip it: you still share a server and a buffer pool, and tooling is worse than either extreme.\n\nThe routing table is part of the design, not an afterthought. A request resolves tenant from the token, never from a raw host header alone, and opens the connection for that tenant's database. Cross-tenant reports for your own support staff are an explicit, audited path, not a query that omits the filter. I would revisit the split when a pooled tenant exceeds about 30 percent of its database's CPU for a week. That tenant graduates to a dedicated database. The 12 large systems start there.",
+    "followUps": [
+      "Why add row-level security if EF already filters? — Raw SQL, a report, or a bug that forgets the filter should still return zero rows for the wrong tenant.",
+      "Why not give all 200 clinics their own database? — Migration fan-out and connection pools dominate, and most of those databases would sit nearly idle.",
+      "What metric moves a clinic out of the pool? — Sustained share of CPU or IO, around 30 percent of that pooled database, or a contract that requires a separate backup."
+    ]
+  },
+  {
+    "id": "sd-015",
+    "topicId": "system-design",
+    "title": "Token bucket versus a sliding window",
+    "prompt": "How do you rate limit a chart API per user and per clinic, and why can a fixed one-minute counter allow twice the traffic you intended?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "rate-limiting",
+      "token-bucket",
+      "redis"
+    ],
+    "spokenAnswer": "I limit each user to about 20 requests per second with a burst of 40, and each clinic to about 200 per second, so one script cannot consume the tenant. A token bucket allows that short burst and then refills at a steady rate, which matches a clinician opening a chart and firing a handful of calls. A fixed window counter in Redis, INCR with a 60 second TTL, allows the full quota just before the minute and the full quota just after, so the real burst is twice the number written in the policy. I use a bucket or a sliding window when that 2 times edge matters.",
+    "explanation": "The limiter has to be shared, or each of eight API instances enforces one eighth of the pain and the client gets eight times the budget. Redis is the usual store: a key per user and a key per tenant, atomic update, TTL so idle keys disappear. The decision is the algorithm, not the product logo.\n\nA token bucket holds up to the burst size and refills at the sustained rate. A user bucket of 40 tokens refilling at 20 per second allows one busy screen and then settles at 20 per second. That is what you want at login, when a chart shell fires 15 requests. A sliding window log stores every timestamp and counts those inside the last second. It is exact and it costs memory proportional to the rate, which is fine at 20 per second and wasteful at tens of thousands. A sliding window counter approximates it with two fixed buckets and weighted overlap, which is the compromise I would actually ship.\n\nThe fixed window bug is worth saying with numbers. A limit of 100 per minute, implemented as INCR on a key that expires at the top of the minute, allows 100 requests at second 59 and 100 at second 60. The busiest one-second-straddling interval saw 200. For a login storm that is how you overwhelm SQL while the dashboard says everyone is under the limit. Return 429 with Retry-After. Do not limit health probes. Do apply a stricter bucket to anonymous token endpoints than to authenticated chart reads, and count the tenant bucket as well as the user bucket so a clinic with 400 users cannot multiply 20 per second into an unbounded load.",
+    "followUps": [
+      "Why is the limiter in Redis and not in each process? — Eight independent limiters grant eight times the budget. A shared atomic counter is what makes 20 per second mean 20.",
+      "When is a sliding log too expensive? — When the allowed rate is very high, because you store one timestamp per request instead of a pair of counters.",
+      "What should a 429 include? — Retry-After, and a body that says which bucket was exhausted, user or clinic, without echoing any patient identifier."
+    ]
+  },
+  {
+    "id": "sd-016",
+    "topicId": "system-design",
+    "title": "Local token bucket, then the shared one",
+    "prompt": "Sketch a token bucket and explain where this in-process version stops being enough for an eight-instance chart API.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "rate-limiting",
+      "token-bucket",
+      "csharp"
+    ],
+    "spokenAnswer": "The bucket refills continuously at a fixed rate and never holds more than its burst capacity. TryTake spends one token or refuses. That object is the right model and the wrong deployment if each of eight instances has its own bucket. A user limited to 20 per second on each box is limited to 160 per second in the fleet. I keep this class for unit tests and for a per-instance safety valve, and I put the quota the client actually sees in Redis, updated with one atomic script.",
+    "explanation": "Approach: model the bucket as a capacity, a refill rate, and a last-update timestamp. Elapsed time times the rate adds tokens, capped at capacity, then the call either spends a token or fails. Using Stopwatch ticks avoids a dependency on the wall clock jumping. The sketch is deliberately single-threaded. A production in-process bucket needs a lock or an interlocked update, and even then it only protects one process.\n\nThe fleet problem is arithmetic. Eight instances times 20 tokens per second is 160 if each enforces the policy alone, and a round-robin balancer will get a chatty client there. The shared implementation stores the same two numbers, tokens and last timestamp, in a Redis hash and updates them in a Lua script so the refill and the spend are one round trip. The key is rate:{tenantId}:{userId} with a TTL of a few minutes so idle users do not leak keys. A second key, rate:{tenantId}, enforces the clinic ceiling of about 200 per second.\n\nI still like a small local bucket in front of Redis. If one instance is being hammered at 5,000 requests per second by a broken loop, it can reject most of them without a cache round trip, then let Redis make the precise decision for the traffic that looks legitimate. The local limit should be at or under the global limit, never a second independent budget. Document the numbers in configuration: user sustained 20, user burst 40, tenant sustained 200. Change them without a deploy if you can, and emit a metric on rejects so a too-small bucket is visible before clinicians open tickets.",
+    "code": "public sealed class TokenBucket\n{\n    private readonly int _capacity;\n    private readonly double _refillPerSecond;\n    private double _tokens;\n    private long _lastTicks;\n\n    public TokenBucket(int capacity, double refillPerSecond)\n    {\n        _capacity = capacity;\n        _refillPerSecond = refillPerSecond;\n        _tokens = capacity;\n        _lastTicks = Stopwatch.GetTimestamp();\n    }\n\n    public bool TryTake(int cost = 1)\n    {\n        var now = Stopwatch.GetTimestamp();\n        var elapsed = (now - _lastTicks) / (double)Stopwatch.Frequency;\n        _lastTicks = now;\n        _tokens = Math.Min(_capacity, _tokens + elapsed * _refillPerSecond);\n        if (_tokens < cost)\n            return false;\n        _tokens -= cost;\n        return true;\n    }\n}",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why is this class not the production limiter by itself? — Each API instance would grant a full budget, so eight instances allow about eight times the intended rate.",
+      "What makes the Redis update correct? — Refill and spend happen in one Lua script, so two requests cannot both observe the same remaining token.",
+      "Why keep a local bucket at all? — It sheds an obvious flood before those requests each pay a Redis round trip."
+    ]
+  },
+  {
+    "id": "sd-017",
+    "topicId": "system-design",
+    "title": "Store the idempotency key with the write",
+    "prompt": "Show how a create-order endpoint reserves an Idempotency-Key and rejects the same key when the body hash differs. What has to commit atomically?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "idempotency",
+      "csharp",
+      "transactions"
+    ],
+    "spokenAnswer": "I require the header, hash the body, and insert the key row in the same transaction as the order. If the insert loses a unique-key race, I load the winner. Same hash means replay the stored response. Different hash means 422. Nothing about this works if the order commits and the key is written later, because a crash in between makes the retry look new.",
+    "explanation": "Approach: treat the first insert of (tenant, user, key) as the reservation. The unique index is the lock. Compute a SHA-256 of the canonical JSON so two serializations of the same order match and a changed dose does not. Begin a transaction, insert the idempotency row as in-progress, insert the order and the audit row, store the status code and response on the key row, and commit. A retry that arrives while the first transaction is open blocks or fails on the unique index and must wait and read, not start a second order.\n\nThe snippet shows the decision before the clinical insert. The important line is the one you cannot see in a controller-only sample: the key row and the order row share a SqlTransaction or a TransactionScope around the EF Core SaveChanges. If you cannot enlist both, you do not have idempotency. You have a best effort. Store the response you actually returned, not a promise to rebuild it, so a replay does not re-run pharmacy logic.\n\nKeep PHI in that stored response inside the same access boundary as the order. Expire rows after 24 hours with a scheduled delete that does not lock the table: batch by created time, a few thousand rows a transaction. Index (TenantId, UserId, IdempotencyKey) unique. A global unique key is wrong because two tenants can legally generate the same GUID, and a key without the user lets one user replay another user's post if they can guess it. Return the original order id on replay so the client can navigate, and log the replay as a retry, not as a second clinical event.",
+    "code": "app.MapPost(\"/orders\", async (HttpRequest http, OrderDraft draft, OrderStore store, CancellationToken ct) =>\n{\n    if (!http.Headers.TryGetValue(\"Idempotency-Key\", out var key) || key.Count != 1 || key[0]!.Length < 16)\n        return Results.Problem(statusCode: 400, title: \"Idempotency-Key is required.\");\n\n    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(draft))));\n    var existing = await store.FindAsync(draft.TenantId, draft.UserId, key[0]!, ct);\n    if (existing is not null)\n    {\n        if (!string.Equals(existing.RequestHash, hash, StringComparison.Ordinal))\n            return Results.Problem(statusCode: 422, title: \"Key reused with a different body.\");\n        return Results.Content(existing.ResponseJson, \"application/json\", statusCode: existing.StatusCode);\n    }\n\n    // Insert key + order + audit in one transaction, then return 201.\n    var created = await store.CreateAsync(draft, key[0]!, hash, ct);\n    return Results.Json(created.Body, statusCode: created.StatusCode);\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "What unique index do you create? — TenantId, UserId, and IdempotencyKey. The clinical order is a separate table linked from that row.",
+      "Why replay the stored body instead of inserting again? — The retry must return the original order id. Running the insert again is how a double-click becomes two prescriptions.",
+      "How long do you keep the key row? — At least as long as clients retry, typically 24 hours, then delete in batches so the table does not grow without a bound."
+    ]
+  },
+  {
+    "id": "sd-018",
+    "topicId": "system-design",
+    "title": "The cursor contract the client can resume",
+    "prompt": "Define the request and response contract for keyset pagination of an audit grid, including the next query the API runs. Why is the cursor opaque?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "pagination",
+      "keyset",
+      "api-contract"
+    ],
+    "spokenAnswer": "The client sends a page size and an opaque cursor, or no cursor for the first page. The response is the rows, a next cursor, and a hasMore flag. The cursor hides the last timestamp, the last id, and a hash of the filter. I keep it opaque so I can add a column to the ordering without shipping a new mobile app, and so a client cannot edit the timestamp to walk someone else's page. The SQL is a seek on the tenant plus the sort pair, not an offset.",
+    "explanation": "Approach: make the first page and the next page the same code path. A missing cursor means \"start at the newest row for this tenant and filter.\" A present cursor means \"start strictly after the row I already showed,\" which for a descending time order is a pair comparison. Fetch pageSize plus one. If the extra row exists, hasMore is true and the next cursor is built from row pageSize, not from the extra row. Cap page size at 100 so a client cannot ask for a million audit rows in one call.\n\nThe filter hash is inside the cursor so a changed patient filter cannot be paired with the old cursor. If the hash does not match the current query string, return 400 and make the client restart. That is kinder than a silently wrong page. Do not put the patient name, medical record number, or any free-text note into the cursor. A cursor lands in client logs and sometimes in URLs if someone is careless. Prefer a header or a JSON field, and if it is a query parameter, keep it opaque and free of PHI.\n\nIndex (TenantId, OccurredUtc DESC, AuditId DESC) matches the order and the seek. Adding a patient filter means a different index, (TenantId, PatientId, OccurredUtc DESC, AuditId DESC), and the cursor still works because the seek keys are the same pair within the filtered range. COUNT(*) is not part of this contract. If the UI wants \"about 2.4 million rows,\" compute that asynchronously and cache it per filter for a minute. Do not make the grid wait on it.",
+    "code": "GET /audits?patientId={opaquePatientId}&pageSize=50\nGET /audits?patientId={opaquePatientId}&pageSize=50&cursor={opaque}\n\nResponse\n{\n  \"items\": [ { \"id\": \"01J...\", \"occurredUtc\": \"2026-12-01T14:03:11Z\", \"action\": \"chart.view\" } ],\n  \"nextCursor\": \"eyJ0IjoiMjAyNi0xMi0wMVQxNDowMzoxMVoiLCJpZCI6IjAxSi4uLiIsImYiOiJhYmMifQ\",\n  \"hasMore\": true\n}\n\nSeek, next page, newest first\nWHERE TenantId = @tenant\n  AND PatientId = @patient\n  AND (OccurredUtc < @t OR (OccurredUtc = @t AND AuditId < @id))\nORDER BY OccurredUtc DESC, AuditId DESC\nFETCH NEXT 51 ROWS ONLY",
+    "codeLanguage": "text",
+    "followUps": [
+      "Why reject a cursor whose filter hash does not match? — The user changed the filter. Continuing the old seek would mix two result sets and look like missing or duplicate rows.",
+      "What do you do with the 51st row? — You do not return it. Its presence sets hasMore, and the cursor is built from the 50th row.",
+      "Why refuse to put a medical record number in the cursor? — Cursors show up in logs and proxies. An opaque id plus a server-side filter keeps the MRN out of that path."
+    ]
+  },
+  {
+    "id": "sd-019",
+    "topicId": "system-design",
+    "title": "Four thousand clinicians miss one cache key",
+    "prompt": "At 08:00 the shared formulary key expires and chart-open latency jumps for one drug while SQL CPU briefly spikes. How do you confirm a stampede and stop the next one?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "cache-stampede",
+      "redis",
+      "scenario"
+    ],
+    "spokenAnswer": "I would check whether thousands of identical SQL queries landed in the same second the Redis key disappeared. If they did, this is a stampede, not a bad plan. The fix is single-flight on that key, TTL jitter, and an early refresh for keys we already know are hot at the start of rounds. I would not scale SQL for a one-second spike that should have been one query.",
+    "explanation": "Clarify: I ask which drug, whether 08:00 is the TTL boundary or the start of clinic, how many API instances missed together, and whether latency returned to normal after the key was warm again. I ask for the SQL text and the Redis miss metric on that key, and whether a publish of a new formulary version happened at the same time.\n\nHypotheses:\n- The key expired and every instance ran cache-aside with no lock, so about 4,000 identical reads hit SQL.\n- A deploy flushed Redis or rotated the key prefix at 08:00 and the whole hot set missed at once.\n- A pharmacist republished the document and a naive update deleted a large prefix, not one key.\n\nDiagnostics: Overlay Redis misses for formulary:{tenant}:{drug} with SQL query count for that drug id, bucketed by second. A stampede is a cliff: misses and a single query shape spike together, then both fall once one SET lands. Query Store will show a trivial plan executed thousands of times, not a new scan. Compare instance logs. If all eight instances queried, the lock has to be in Redis, not only in memory. Check TTL on a sibling key to see whether everything expires on the minute.\n\nFix: Add a Redis lock with a short TTL around the rebuild, and have the other requests wait about 50 milliseconds and read the cache again. Jitter TTL by 10 percent when setting the key. For the top few dozen drugs, refresh when remaining TTL drops below 60 seconds. If a deploy flushed the cache, stop doing that; warm the hot set or let it fill under single-flight.\n\nPrevention: Alert when one cache key's miss count exceeds a small threshold per second, for example 50, and when a single SQL text suddenly runs thousands of times. A load test that expires a hot key under concurrency belongs in the suite. The success condition is one SQL execution and a p99 that stays near the cache-hit budget of a few milliseconds plus the network.",
+    "followUps": [
+      "Which two charts should line up in time? — Redis misses for that exact key and SQL executions of that drug's query, both in one-second buckets.",
+      "Why is a bigger SQL SKU the wrong first move? — The spike is duplicate work. One query fills the key. Extra cores would sit idle the rest of the hour.",
+      "What threshold is worth paging on? — A single key missing more than about 50 times in a second, because the second miss should already have been waiting on the first."
+    ]
+  },
+  {
+    "id": "sd-020",
+    "topicId": "system-design",
+    "title": "A lab status the replica has not caught",
+    "prompt": "A clinician saves a lab acknowledgement and the next screen, served by a read replica, still shows the old status for several seconds. How do you correct the design?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "replication",
+      "read-your-writes",
+      "scenario"
+    ],
+    "spokenAnswer": "The save committed on the primary and the following read went to a replica that was behind. I would send that caller's next read to the primary until the version they just wrote is visible, and leave everyone else's timeline on the replica. I would also put the replica lag on a chart. Several seconds is already a long time for a status the user thinks they changed. It is not a reason to send all 45 reads per second back to the primary.",
+    "explanation": "Clarify: I ask how long \"several seconds\" is, whether only the author sees the stale status or every colleague does, which screen issues the follow-up GET, and whether the POST response included a rowversion. I ask for replica redo lag at that minute and whether a batch job was running.\n\nHypotheses:\n- The GET is hard-wired to the replica with no read-your-writes exception, and lag was a few seconds.\n- The client cached the old status and never sent the new version.\n- The save acknowledged before commit, so the primary itself did not have the row yet. That is worse than replica lag and looks similar on the screen.\n\nDiagnostics: Take the trace id from the POST and the GET. Confirm the POST committed on the primary and returned a version, and confirm the GET's connection string or application intent is read-only. Compare the GET timestamp to the replica's last redo time. If the GET hit the primary and still showed the old status, the bug is not replication. Look at the transaction scope and at any client cache. Record lag in seconds, not as a boolean.\n\nFix: Include the new rowversion in the POST body. Route a GET that presents a version the caller just wrote to the primary, or to the replica only after its hardened log includes that version. A five-second stickiness cookie for that user is an acceptable coarser fix if version plumbing will take longer, and it moves one user's reads, not the fleet's. Do not turn off the replica for the ward list.\n\nPrevention: A test that commits and immediately reads on the replica path must either see the new status or be forced onto the primary. Alert when timeline lag exceeds 5 seconds. The product copy on a colleague's screen can say the list is a moment behind. The author's own screen cannot.",
+    "followUps": [
+      "What do you compare to prove replica lag? — The POST commit time and version against the replica's last redone log time at the moment of the GET.",
+      "Why not send every read to the primary after one complaint? — You move the whole read load back onto the writer and recreate the bottleneck the replica was for.",
+      "What belongs in the POST response to make this possible? — The new rowversion or etag, which the client echoes on the follow-up GET."
+    ]
+  },
+  {
+    "id": "sd-021",
+    "topicId": "system-design",
+    "title": "Page four hundred of the audit grid",
+    "prompt": "Auditors click to page 400 of a 50-row grid and the request times out, while page 1 returns in about 40 milliseconds. How do you redesign the paging?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "pagination",
+      "audit-log",
+      "scenario"
+    ],
+    "spokenAnswer": "Page 1 is a 50-row seek. Page 400 is OFFSET 19950, which finds and throws away about 20,000 index rows before it returns anything. I would replace page numbers with a keyset cursor on time and id, and I would give auditors filters by patient, actor, and day. I would not add a covering index to make a deep offset slightly less bad. The contract is the problem.",
+    "explanation": "Clarify: I ask for the exact SQL, the page size, whether they sort by time, how large the tenant's audit table is, and whether the UI truly needs to jump to page 400 or only to move forward. I ask if COUNT(*) runs on the same request. I want the timeout value, often 30 seconds, and the p99 of page 1 versus page 50 versus page 400.\n\nHypotheses:\n- OFFSET grows linearly and page 400 crosses the command timeout while page 1 seeks 50 rows.\n- A COUNT(*) over the tenant's full audit history runs alongside the page and dominates.\n- The grid sorts by a non-indexed column such as user display name, so every page is a sort of a large set, and page 1 only looked fast because of a cached plan or a small tenant.\n\nDiagnostics: Capture the text from Query Store. Look for OFFSET 19950 FETCH NEXT 50 and for a parallel count. Compare logical reads by page number. If page 1 is 50 reads and page 400 is tens of thousands, you have confirmed the skip. Check the index order against the ORDER BY. Look at the API trace to see whether the UI fires the count on every click.\n\nFix: Ship keyset pagination and an opaque cursor. Index (TenantId, OccurredUtc DESC, AuditId DESC). Add patient, actor, and date filters so an auditor reaches a row by seeking, not by clicking 400 times. If a total is required, compute an approximate count asynchronously and cache it for a minute. Cap the old offset endpoint at a few thousand rows so existing clients fail fast instead of timing out.\n\nPrevention: A performance test that requests the equivalent of a deep page must stay under the same budget as the first page, a few hundred milliseconds, or the test fails. Code review rejects OFFSET on the audit table. The UI copies \"older than this row\" rather than a page number.",
+    "followUps": [
+      "What SQL shape proves the diagnosis? — ORDER BY time with OFFSET 19950 FETCH NEXT 50, and logical reads that climb with the page number.",
+      "Why is a new index not enough? — The engine still has to walk past 19,950 keys. A better index makes each step cheaper and leaves the slope in place.",
+      "What UI replaces a jump to page 400? — Filters for patient, actor, and day, plus a next-page cursor. Auditors are searching, not counting pages."
+    ]
+  },
+  {
+    "id": "sd-022",
+    "topicId": "system-design",
+    "title": "A medical record number in the query string",
+    "prompt": "A chart URL looks like /charts?mrn=884221&dob=1972-04-03. Where does that identifier leak, and what do you change in the API?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "phi",
+      "healthcare",
+      "urls"
+    ],
+    "spokenAnswer": "That query string is PHI in a place we do not control. It will land in Kestrel or Front Door access logs, in browser history, in a Referer header when the page calls analytics, and in Application Insights if the full URL is collected. I would address the chart by an opaque id that is useless without an authorized token, pass clinical identifiers in the body or not at all, and scrub query strings from traces. I would also treat the logs that already contain MRNs as an incident, not as a backlog item.",
+    "explanation": "Clarify: I ask whether this URL is emailed, bookmarked, or only used by our SPA, which gateways log the raw URL, how long those logs are retained, and whether a third-party script is loaded on the page. I ask if the MRN alone plus a stolen cookie is enough to open the chart. I want a sample access-log line from Front Door and from the API.\n\nHypotheses:\n- Access logs, CDN logs, and the telemetry SDK store the raw query string, so MRN and date of birth are now in systems with a wider audience than the chart API.\n- The browser sends that URL as a Referer to an analytics host that is not a business associate.\n- Support staff paste the URL into tickets, so the PHI spreads into the help desk tool.\n\nDiagnostics: Search a day's access logs for the parameter names mrn and dob and count the hits. Check Application Insights for requests where the URL includes them. Inspect the SPA for third-party scripts and for any outbound call that could carry Referer. Review log retention. A 90-day log of every chart open is a second medical record with worse access control. Confirm whether authorization actually checks the caller's right to that patient, or whether knowing the MRN is treated as possession.\n\nFix: Change the route to /charts/{chartId} where chartId is an opaque surrogate, and keep MRN lookup on a POST that returns the surrogate after an authorization check. Set telemetry to drop query strings, or to allow-list parameters that are not identifiers. Add Cache-Control: no-store on chart responses. Referrer-Policy: no-referrer on those pages. Purge or redact the logs you already wrote, and shorten retention for edge logs. File the disclosure path your compliance officer expects.\n\nPrevention: A unit test and an integration test fail the build if a known PHI field name appears in a route template or a logged URL. Code review uses a short deny-list: mrn, ssn, dob, name, address. Authorization stays on every read even when the id is opaque, because opacity is not a permission.",
+    "followUps": [
+      "Why is an opaque id not enough by itself? — If the API does not check that this caller may see this patient, a guessed or leaked id is still a broken access control.",
+      "Which systems copy the query string without you asking? — Reverse proxies, CDN logs, browser history, Referer headers, and APM SDKs that record the full request URL.",
+      "What response header do you set on a chart payload? — Cache-Control no-store, so a shared browser or an intermediary does not keep the body, and a tight Referrer-Policy."
+    ]
+  },
+  {
+    "id": "sd-023",
+    "topicId": "system-design",
+    "title": "What you give up when a region partitions",
+    "prompt": "A medication-order API runs in two regions and the link between them fails. Which side do you let keep taking orders, and what are you refusing by that choice?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "cap",
+      "consistency",
+      "multi-region"
+    ],
+    "spokenAnswer": "I pick consistency for medication orders. If a region cannot see the primary, or cannot see a quorum, it stops accepting orders and serves read-only what it knows is stale. I am refusing availability: clinicians in the partitioned region see an error instead of a save. I will not let both regions create orders for the same patient and reconcile doses later. For anonymous education content I would choose the opposite, because a stale pamphlet is not a second prescription. The partition forces the choice. It does not let me keep both.",
+    "explanation": "CAP is a statement about a partition, not a personality type for your whole company. When the network between regions fails, a write that must be durable on both sides cannot also be guaranteed to succeed in both sides. For orders I want a single writer, or a quorum, so two clinicians cannot ack two different doses. That is a CP choice: the side that cannot confirm the write returns an error or a read-only mode. The number I would put on it is a 30 second detection window and then a hard reject, not a queue that pretends the save succeeded.\n\nPACELC is the weekday version. Even when the link is healthy, synchronous commit to the other region adds latency, often tens of milliseconds cross-country and more if the regions are far apart. If the save budget is 800 milliseconds that may fit. If it does not, you are choosing latency over a synchronous replica, and your recovery point objective becomes \"what the async log had hardened,\" which you then have to name. A 2 second async lag is a 2 second loss if you fail over at the wrong moment.\n\nSplit the product. Orders and identity of \"what is the active dose\" are CP. A cache of drug-education HTML can be AP and expire in an hour. Do not use one consistency story for both because they share an API gateway. Say what the clinician sees during the partition: a clear 503 on save, local reads marked stale, and no silent write to a laptop store that will merge later. Merging clinical truth after the fact is how you create two active orders. If the business insists both regions must take writes, the design needs conflict handling and a clinician in the loop, which is a different and more expensive product.",
+    "followUps": [
+      "What do you serve from the region that cannot write? — Reads, labeled with their staleness, and a 503 on order creates. You do not queue a fake success.",
+      "Where does PACELC show up when nothing is broken? — Synchronous cross-region commit adds latency to every save. Async commit gives that latency back and puts a number on data loss.",
+      "Which part of the same site can stay available? — Anonymous education content can be stale. The active medication list cannot accept two writers."
+    ]
+  },
+  {
+    "id": "sd-024",
+    "topicId": "system-design",
+    "title": "A read model that is not the order table",
+    "prompt": "The ward timeline joins six tables and is now the slowest screen, while saving an order is still fast. When is a separate read model justified, and how stale may it be?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "cqrs",
+      "read-model",
+      "latency"
+    ],
+    "spokenAnswer": "I would split the read when the timeline's shape is stable and its query is the problem, not when I am still changing the rules every week. The write model stays normalized on the primary and commits the order in one transaction. A projection builds a timeline row per patient, already ordered, so the screen is one point read. I would allow about one to two seconds of lag on that screen and show the timestamp. I would not make the save request wait for the projection. The POST still returns from the primary. CQRS is a second model plus a lag budget, not a license to have every service read everyone else's tables.",
+    "explanation": "The join is expensive because it serves a screen the write model was not shaped for: six tables, a sort, and a ward of 30 patients refreshing every 15 seconds. At 20 wards that is 40 refreshes a second of a heavy query, which can dwarf the 7 order writes a second from the capacity worksheet. Indexing may still win. I would look at the plan before I add a pipeline. If the query is inherently a scatter of aggregates, a projection is the cleaner fix.\n\nThe projection is fed from the outbox or from the change feed of the write commit, so it only moves forward on committed facts. It writes a denormalized document: patient, last 50 events, each with type, summary, and time. The screen reads that document by primary key. Rebuild is a feature. You keep the write model as the source and you can drop the read model and replay. If you cannot replay, you have a second source of truth and you will eventually not know which one is right.\n\nLag is the product decision. One to two seconds is honest for a projection that is asynchronous. The UI should show \"as of 14:03:11\" rather than imply the row is current. The save button does not read the projection to decide success. A clinician who needs the order they just entered gets it from the POST body or a versioned primary read. Avoid CQRS when the team is small and the query can be fixed with a covering index, because you will now deploy a writer, a projector, a lag monitor, and a rebuild tool. I would add it when the heavy read is stable and it threatens the write SLO, and I would page when projection lag exceeds 5 seconds.",
+    "followUps": [
+      "What has to be true before you add a projection? — The screen's shape is stable, a simpler index will not hit the latency target, and you can rebuild the view from the write model.",
+      "How does the save path prove it worked? — The primary transaction commits and the POST returns the new version. The timeline is allowed to catch up afterward.",
+      "What do you alert on? — Projection lag over about 5 seconds, and a rebuild that fails to match a checksum of recent write-model ids."
+    ]
+  },
+  {
+    "id": "sd-025",
+    "topicId": "system-design",
+    "title": "A medication order that spans three systems",
+    "prompt": "Saving a medication order must reserve stock in the pharmacy system and check eligibility, and those are separate services with their own databases. How do you structure that workflow?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "saga",
+      "consistency",
+      "healthcare"
+    ],
+    "spokenAnswer": "There is no distributed transaction across those databases, and I will not pretend there is. I use a saga. The order service commits the order locally as pending, then calls eligibility and pharmacy with timeouts inside an overall budget of about two minutes. Each step is idempotent. If pharmacy rejects the reservation, I run a compensation that marks the order cancelled and releases any eligibility hold. The clinician sees pending until the saga reaches accepted or rejected. I do not leave them on a spinner for two minutes. I return 202 with an order id they can refresh.",
+    "explanation": "A single SQL transaction cannot enlist a pharmacy system you do not own. Two-phase commit across HTTP is how you create in-doubt transactions and 3 a.m. pages. The saga is an explicit state machine: Pending, EligibilityHeld, StockReserved, Accepted, Rejected, Compensating. Persist the state in the order database. Crash recovery reads the row and continues. That is why the state has to be durable before you call the next service.\n\nOrchestration fits this better than choreography. One owner, the order service, decides the next call and the compensation. Eligibility and pharmacy do not need to know about each other. Time budgets: 10 seconds for eligibility, 15 seconds for the reservation, retries only on a timeout or a 503, and only because both calls carry an idempotency key. A 409 or a clinical rejection is not retried. If the overall clock exceeds two minutes, the saga stops calling and opens a work item for a person. Silent retry for half an hour can reserve stock the clinician has already replaced with a different order.\n\nCompensation is not an undo in the database sense. Cancelling a reservation is a new request that pharmacy must honor idempotently. If pharmacy cannot be reached to cancel, the saga stays in Compensating and an alert fires. You do not mark the order Rejected until the compensation succeeds or a person confirms the stock was released. Show the clinician the state. Pending is an honest word. Accepted means both downstream steps committed. The audit log records each transition, who initiated the order, and the correlation id, in the order service's transaction when the state changes. That gives a GxP reviewer a sequence they can read without reconstructing it from three systems' logs.",
+    "followUps": [
+      "Why not a distributed transaction? — The pharmacy database is not yours to enlist. A two-phase commit over HTTP leaves transactions in doubt when a participant disappears.",
+      "What is a compensation if it is not a rollback? — A new idempotent request, such as release-reservation, that persists until it succeeds or a person resolves it.",
+      "What does the clinician see during the two-minute budget? — A pending order id from a 202, not a blocked browser, and a final accepted or rejected state when the saga finishes."
+    ]
+  },
+  {
+    "id": "sd-026",
+    "topicId": "system-design",
+    "title": "Shard the patient index without a hot clinic",
+    "prompt": "You expect a few thousand requests per second and one health system that is about 40 percent of writes. How do you choose a shard key for the patient index?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sharding",
+      "partition-key",
+      "multi-tenancy"
+    ],
+    "spokenAnswer": "I shard by tenant, and I do not hash that one health system across the same bins as everyone else and call it balanced. Forty percent of writes on one key is a hot shard if that tenant shares a database with smaller clinics. They get their own database, sized for their 40 percent, and the long tail of small clinics is hashed across a few pooled databases. I would not shard by patient id across the whole product, because a visit still needs one patient's chart in one place, and I would not shard by a timestamp that makes every morning's writes land on the same partition.",
+    "explanation": "A shard key is the thing you will not join across later. Tenant id matches how the business isolates data and how you route a request from the token. Hashing tenant id across eight databases looks even when tenants are similar. It is not even here. If tenant A is 40 percent of 2,000 writes per second, that is 800 writes per second on whichever shard owns A, and the other seven shards share 1,200. You sized the cluster for the average and the average is a lie.\n\nGive A a dedicated database from the start, with its own compute, and put small tenants on pooled shards of roughly equal measured load, not equal counts. Revisit when any pooled tenant crosses about 30 percent of its shard. The routing table is tenant id to connection string, cached in the API, refreshed on change. Every query includes the tenant. There is no scatter-gather list of all patients in the product. Support tools that need that are offline and audited.\n\nInside the large tenant, if 800 writes per second of small transactions fit on one primary, stop. Vertical scale plus a replica is simpler than splitting one health system. If it does not fit, split by a stable facility id, not by random patient id and not by insert time. Facility id keeps a site's patients together so the common chart read is one shard. A time-based key piles today's inserts on one partition and leaves yesterday's partition idle, which is the hotspot you just built on purpose. Publish the target: each shard under 50 percent CPU at peak, connection count under the worker budget, and a documented move procedure for the next tenant that outgrows its pool.",
+    "followUps": [
+      "Why is hashing every tenant into eight bins the wrong picture here? — One tenant is 40 percent of writes, so one bin is hot no matter how even the other tenants look.",
+      "Why refuse a timestamp as the shard key? — All of today's inserts land on one partition, and that partition becomes the hotspot the split was meant to avoid.",
+      "When do you split the large health system further? — When its dedicated primary cannot hold peak writes under your CPU target even after a reasonable scale-up."
+    ]
+  },
+  {
+    "id": "sd-027",
+    "topicId": "system-design",
+    "title": "RPO, RTO, and which region is allowed to write",
+    "prompt": "A contract says recovery point objective 15 minutes and recovery time objective 30 minutes for the chart database. What architecture does that actually permit?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "disaster-recovery",
+      "rpo",
+      "rto"
+    ],
+    "spokenAnswer": "Fifteen minutes of data loss and thirty minutes of downtime is an active-passive design with asynchronous replication or frequent log backups, not an active-active pair and not a once-a-night backup. I run one writer region. The other region applies the log continuously and is allowed to take over only if its lag is inside 15 minutes. I practice the failover so the 30 minutes includes detection, promotion, connection cutover, and a smoke test, not just the database promotion click. If someone wants zero data loss, the contract is the wrong contract.",
+    "explanation": "RPO is how much committed data you may lose. RTO is how long the product can be down while you recover. A nightly full backup has an RPO of up to 24 hours, so it does not meet 15 minutes no matter how fast you restore it. Log backups every 5 minutes, or async replication with a measured lag under 15 minutes, can meet the RPO if you actually watch the lag. The moment you fail over to a replica that is 20 minutes behind, you have missed the contract even if the failover felt fast.\n\nRTO of 30 minutes rules out a restore-from-blob as the primary plan unless you have rehearsed it inside that window, which for a multi-terabyte database is unlikely. Promotion of a warm replica is the plan that fits. Budget the 30 minutes honestly: 5 to detect and decide, 5 to fence the old primary so it cannot keep taking writes, 5 to promote, 10 to repoint the API and warm pools, 5 to smoke-test a chart read and a rejected write. If that drill takes 50 minutes, the design does not meet the contract yet.\n\nActive-active writes do not fall out of this contract. They are a stricter consistency problem you take on for latency or for an RTO near zero. With a 30 minute RTO I would not pay for dual writers. I would pay for a replica in a second region, a runbook that refuses promotion when lag is over the RPO, and an alert at 10 minutes of lag so a human still has time. State the data-loss window in the incident template. Fifteen minutes is a clinical and a compliance fact, not only a database metric. Orders that existed only on the lost primary have to be reconciled with the pharmacy, which is why the outbox lag matters as much as the SQL lag.",
+    "followUps": [
+      "Why does a nightly backup fail this contract even if restore is fast? — You can lose everything since the last backup, up to about 24 hours, which is worse than a 15 minute RPO.",
+      "What do you check before promoting the replica? — That its redo lag is inside the 15 minute RPO. A fast promotion of a stale replica still misses the contract.",
+      "What has to fit inside the 30 minute RTO besides the database? — Detection, fencing the old writer, connection cutover, pool warmup, and a smoke test of a real chart read."
+    ]
+  },
+  {
+    "id": "sd-028",
+    "topicId": "system-design",
+    "title": "An audit trail an inspector can actually query",
+    "prompt": "Design the audit trail for chart views and order changes so a GxP inspector can answer who changed a dose, from what, to what, and when, without scanning the application log.",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "audit-log",
+      "gxp",
+      "healthcare"
+    ],
+    "spokenAnswer": "I would not hand an inspector a file of unstructured logs. I would write an append-only audit row in the same transaction as the change: tenant, actor, utc time, entity, action, correlation id, and the old and new values for the fields that matter. Views of a chart get a row too, because access to PHI is part of the question. The inspector queries by tenant, patient or order, and a time range, through an index that supports that seek, on a store that the application login cannot update or delete. Corrections are new rows. Nothing is rewritten.",
+    "explanation": "Part 11's practical demand on this design is an attributable, time-stamped trail of creation, modification, and deletion of regulated records, including who did it and what the previous value was. HIPAA's audit-control requirement is the companion for access to electronic PHI. A stdout log can support an incident and still fail this test, because it is incomplete, mutable, and indexed for engineers rather than for \"show me order 1844.\" Put the trail in a table or a dedicated audit database with insert rights only for the application role and no update or delete rights. Administrators who need to purge by retention use a separate job identity that writes its own audit row for the purge.\n\nThe row is narrow and specific. Actor id and display name at the time, not a join that changes when HR renames them. OccurredUtc from the server clock you sync with NTP, not the laptop clock. Action names from a fixed set: chart.view, order.dose.change, order.cancel. Old and new values for the dose, stored because the inspector will ask, and encrypted at rest because they are PHI. Do not stuff the entire chart JSON into every view event or the table becomes the most expensive database you run. A view event stores actor, patient id, reason code, and time. A change event stores the field-level diff.\n\nQuery shape drives the index: (TenantId, EntityId, OccurredUtc) and (TenantId, ActorId, OccurredUtc). Partition by month so a 10-year retention, on the order of 24 gigabytes a year at 2 kilobytes times 12 million rows, stays manageable. Serve the inspector from a replica so a wide query does not sit on the primary. The UI is keyset pagination with filters, never a deep offset. Retention follows the stricter of the HIPAA documentation floor, six years, and the sponsor or state rule for the chart, which you should name in the design. A legal hold flag stops the purge job. The trail for a regulated order is not a feature you bolt on after the first inspection.",
+    "followUps": [
+      "Why is the application log not the audit trail? — It is incomplete, easy to edit or drop, and it is not indexed for who changed which order. An inspector will not accept a grep.",
+      "What rights does the application login have on the audit table? — Insert only. Update and delete are not granted. A purge job is a different identity and writes its own trail.",
+      "Which index answers the inspector's first question? — Tenant plus entity id plus time, so one order's history is a seek, not a scan of the year."
+    ]
+  },
+  {
+    "id": "sd-029",
+    "topicId": "system-design",
+    "title": "Append an audit row in the same transaction",
+    "prompt": "Show the write path that updates a dose and appends the audit row together. What bug appears if the audit insert runs after SaveChanges commits?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "audit-log",
+      "ef-core",
+      "transactions"
+    ],
+    "spokenAnswer": "The dose change and the audit insert share one SaveChanges. If the process dies, both disappear or both remain. If I commit the dose and then insert the audit row, a crash or a constraint failure leaves a clinical change with no trail, and I cannot reconstruct the previous dose from memory. The inspector sees a current value and a hole. That hole is the bug. I also grant the app login insert-only on the audit table so a later bug cannot update the history to match a story.",
+    "explanation": "Bug: two separate commits create a window where the order row is already the new dose and the audit row does not exist. Retrying the request can write a second clinical change or a duplicate audit, and the original previous value is gone from the in-memory object. A GxP reviewer treats that hole as a missing record, not as a logging inconvenience.\n\nApproach: load the order, copy the old dose into the audit entity before you mutate, add both the mutated order and the new audit entity, and call SaveChanges once so EF Core wraps them in one transaction. The unique order update uses the rowversion token, so two clinicians changing the same dose collide and neither silently wins. The audit row stores actor, utc time, old dose, new dose, and correlation id. It does not store a stack trace or a connection string.\n\nKeep the audit entity in the same database so the transaction is local. If a future design moves audit to another store, the same atomicity requirement becomes an outbox: the order transaction writes an audit-intent row, and a relay appends to the audit store. You do not \"best effort\" the insert after the response. Tests should kill the process, or throw, between the two logical writes and assert that you cannot observe a new dose without the matching audit row. That test is worth more than a policy document that says we always audit.",
+    "code": "await using var tx = await db.Database.BeginTransactionAsync(ct);\nvar order = await db.Orders.SingleAsync(o => o.Id == command.OrderId && o.TenantId == tenantId, ct);\nvar audit = new OrderAudit\n{\n    TenantId = tenantId,\n    OrderId = order.Id,\n    ActorId = actorId,\n    Action = \"order.dose.change\",\n    OldDose = order.Dose,\n    NewDose = command.Dose,\n    OccurredUtc = time.GetUtcNow(),\n    CorrelationId = correlationId\n};\norder.Dose = command.Dose;\ndb.OrderAudits.Add(audit);\nawait db.SaveChangesAsync(ct);\nawait tx.CommitAsync(ct);",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "What does the rowversion token prevent on this path? — A lost update where two clinicians read the same dose and the later save overwrites the earlier one without a conflict.",
+      "How do you get atomicity if audit must live in another database? — Write an outbox row in this transaction and have a relay append to the audit store. Do not insert after commit and hope.",
+      "What database permission matches this design? — The application role can insert into the audit table and cannot update or delete existing audit rows."
+    ]
+  },
+  {
+    "id": "sd-030",
+    "topicId": "system-design",
+    "title": "Shed low-priority work when the queue is deep",
+    "prompt": "When in-flight requests pass a threshold, which chart API routes do you reject first, and how do you implement that without dropping medication saves?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "backpressure",
+      "load-shedding",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "I shed searches, exports, and timeline refreshes before I shed a dose save or a chart open by id. The signal is in-flight requests or the thread-pool queue, not CPU alone, because the process can be drowning in waits while CPU looks calm. A shed request gets 429 and Retry-After, and it is a deliberate fail rather than a 30 second hang. Health checks stay up so the balancer does not restart a node that is protecting itself. I would rather serve 100 percent of saves and 0 percent of CSV exports than 50 percent of everything, slowly.",
+    "explanation": "Approach: a middleware at the front of the pipeline reads a shared in-flight gauge and a route class. Critical routes, order writes and point reads of a chart, always pass until a hard safety ceiling that means the process is about to fall over. Deferrable routes fail fast once in-flight work passes a soft threshold you set from a load test, for example 200 concurrent requests on a 2-core instance when the healthy operating point is 80. The threshold is per instance. A fleet-wide overload is handled by the same check on every node plus autoscaling.\n\nClassify routes in endpoint metadata so a new controller does not become critical by accident. Exports and ad-hoc search are deferrable. Login is critical but should have its own stricter rate limit so a credential-stuffing run cannot hide inside the critical bucket. When you shed, do not write a partial order. Return 429 before the action runs. Include Retry-After of a few seconds so well-behaved clients back off. Count sheds by route class in metrics. If critical sheds rise above zero, that is a page. If only exports shed, that is the limiter doing its job.\n\nThis is local load shedding, not a capacity plan. If you shed exports every morning, you need more capacity or a queue for exports with a visible backlog. Shedding is how you keep the SLO for saves, whose budget might be 800 milliseconds, when a neighbor runs a report. Pair it with a bulkhead so the export path has a small concurrency cap of its own, for example 4 per instance, and never borrows the save path's threads. Test it. A drill that saturates the instance with search must still POST an order in under a second.",
+    "code": "app.Use(async (context, next) =>\n{\n    var path = context.Request.Path.Value ?? string.Empty;\n    var critical = HttpMethods.IsPost(context.Request.Method) && path.StartsWith(\"/orders\", StringComparison.OrdinalIgnoreCase);\n    var inflight = Inflight.Current;\n    if (!critical && inflight > 200)\n    {\n        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;\n        context.Response.Headers.RetryAfter = \"5\";\n        return;\n    }\n\n    Inflight.Increment();\n    try { await next(); }\n    finally { Inflight.Decrement(); }\n});",
+    "codeLanguage": "csharp",
+    "followUps": [
+      "Why shed on in-flight count instead of CPU percent? — Threads can be blocked on SQL or HTTP while CPU stays low. The queue depth is the signal that new work will wait.",
+      "What must still succeed while exports are shedding? — Order writes and point chart reads. If those start returning 429, the soft limit is no longer the problem.",
+      "Why leave health checks out of the shed path? — A failing liveness probe restarts the node. The node is busy on purpose and should stay in service for critical routes."
+    ]
+  },
+  {
+    "id": "sd-031",
+    "topicId": "system-design",
+    "title": "Partition math for two hundred clinics",
+    "prompt": "Show the arithmetic that places 200 clinics and one large health system onto databases, and name the number that would make you move a clinic.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "sharding",
+      "capacity",
+      "multi-tenancy"
+    ],
+    "spokenAnswer": "I write the load, not just the tenant count. Two hundred small clinics at similar size can share four pooled databases. The health system with 40 percent of writes gets its own primary because dropping it into one of those pools would pin that pool at several times the others. I move a pooled clinic when it holds about 30 percent of its database's peak CPU or writes for a week. Equal tenant counts are not equal load, and the page should make that obvious.",
+    "explanation": "Approach: start from peak writes per second and the fraction that belong to the large tenant. Subtract that fraction before you divide the rest. Then check connection count, because a design that is fine on queries can still be wrong on sessions. The dedicated database is sized for the large tenant's peak, with headroom to about 50 percent CPU so a bad plan does not immediately exhaust it. Each pooled database is sized for a quarter of the remaining load plus one noisy tenant.\n\nThe move threshold is 30 percent of a pool's peak writes or CPU sustained across a week, not a one-hour spike. A clinic that crosses it gets a dedicated database and a routing-table change, not a reshuffle of every hash slot. I also flag the opposite problem: a pool whose busiest tenant is under 5 percent and whose CPU is under 20 percent is a candidate to merge later, so you do not collect idle databases forever.\n\nConnections are part of the arithmetic. Eight API instances with a pool of 30 toward each of five databases is 1,200 sessions if every pool is full, which they will not be, but the maximum is what SQL must accept. Cap each pool and measure active sessions. If the large tenant's database has a worker limit near 200, a pool of 30 times eight instances already overshoots and the cap has to come down or the API tier has to stop opening one pool per instance without a multiplexer. The worksheet is what I would put in the design review. The diagram without it is decoration.",
+    "code": "Peak writes/s, whole product                 2,000\nLarge health system share                    40%  = 800 writes/s\nRemaining 200 clinics                        1,200 writes/s\nPooled databases                             4\nTarget per pool                              300 writes/s\n  plus one noisy tenant                      up to 30% of that pool\nDedicated database for the 40% tenant        1\n  CPU target at peak                         about 50% on its SKU\nMove a clinic out of a pool when\n  its share of that pool's peak writes       >= 30% for 7 days\nSessions, worst case\n  8 API instances * pool 30 * 5 databases    1,200\n  action                                     cap pools to the SQL worker budget",
+    "codeLanguage": "text",
+    "followUps": [
+      "Why not divide 2,000 writes by 8 shards and call them even? — The large tenant is 800 of those writes and lands on one shard, so the average hides a hotspot.",
+      "What does the 30 percent rule trigger? — A move of that one clinic to a dedicated database and a routing change, not a rehash of every other tenant.",
+      "Why is 1,200 sessions a design input? — It is the maximum the API tier can open. The SQL worker limit has to be higher than the cap you actually configure."
+    ]
+  },
+  {
+    "id": "sd-032",
+    "topicId": "system-design",
+    "title": "Two bookings take the same appointment slot",
+    "prompt": "Two coordinators book the same provider slot in the same second and both requests return success. How do you stop a double book without serializing the whole clinic?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "concurrency",
+      "appointments",
+      "scenario"
+    ],
+    "spokenAnswer": "Both requests read an empty slot and both inserted, which means the database never had a unique constraint to reject the second one. I would add a unique index on tenant, provider, and start time for active bookings, catch the duplicate as a 409, and require an idempotency key so a retry of the winner does not look like a second patient. I would not take a table lock on every booking. One unique index serializes only the conflicting pair.",
+    "explanation": "Clarify: I ask whether the two successes are two patients or one patient double-submitted, whether the slot length overlaps rather than matching exactly, and what the two response bodies contain. I ask for the current unique indexes and for the transaction isolation level. I want both trace ids and the insert timestamps.\n\nHypotheses:\n- The code checks for an existing row and then inserts, and the two transactions do not conflict because nothing unique is indexed.\n- Overlapping ranges are allowed by an equality-only constraint, so 09:00-09:30 and 09:15-09:45 both commit.\n- A retry of a successful booking used a new idempotency key and created a second row for the same patient.\n\nDiagnostics: Read the two appointment rows and compare tenant, provider, start, end, patient, and trace id. Look at the indexes. If you only find a primary key on appointment id, the check-then-insert race is open. Reproduce with two parallel transactions in a test. Inspect isolation: read committed does not stop this race. A unique index does. For overlaps, a simple unique start time is not enough if variable lengths are allowed; you need a constraint strategy you can explain, such as fixed slot keys or an exclusion approach you enforce in a serialized booking command per provider.\n\nFix: Add a unique filtered index on (TenantId, ProviderId, StartUtc) where status is active. Map SQL 2601 and 2627 to a 409 with a problem document that says the slot was taken. Keep the insert and the idempotency row in one transaction. If slots can overlap, book through a single command that locks the provider's slot row, or store fixed 15-minute slot ids so uniqueness is equality again. Do not lock the appointments table.\n\nPrevention: A test with 20 parallel bookings of one slot expects 1 success and 19 conflicts, and it runs in CI. The index is part of the migration that creates the table, not a follow-up. Dashboards count 409s on booking so a missing index in one environment shows up as a zero, which is suspicious, or as a spike after a bad release.",
+    "followUps": [
+      "Why does read committed allow both inserts? — Each transaction's existence check sees no row, and without a unique index the two inserts do not conflict.",
+      "What do you return to the coordinator who lost? — A 409 that says the slot is taken, not a 500, and the client refreshes availability.",
+      "How do overlapping ranges change the constraint? — Equality on start time is not enough. Use fixed slot ids or a per-provider booking command that locks just that provider."
+    ]
+  },
+  {
+    "id": "sd-033",
+    "topicId": "system-design",
+    "title": "Cache and SQL disagree after a formulary edit",
+    "prompt": "A pharmacist updates a dose form and some API instances still serve the old formulary document for up to ten minutes. How do you tighten that?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "caching",
+      "invalidation",
+      "scenario"
+    ],
+    "spokenAnswer": "Ten minutes is the TTL doing the job of invalidation, which means a publish did not reliably remove or replace the key. I would delete or version the key in the same change that commits the new row, and I would keep a short TTL only so a missed delete heals. A drug-safety change cannot wait on the clock. If some instances keep serving old bytes after a successful delete, they are holding an in-process copy I forgot about.",
+    "explanation": "Clarify: I ask whether every instance is stale or only some, whether the pharmacist's own session saw the new value, how the publish is written, and whether Redis was reachable from the write path. I ask if IMemoryCache sits in front of Redis. Ten minutes matching the TTL is a strong clue, and I want it confirmed against the key's original expiry.\n\nHypotheses:\n- The write updates SQL and relies on TTL, so every node serves the old document until expiry.\n- The write deletes the Redis key but an in-process cache on each instance still holds the old bytes for its own TTL.\n- The delete runs only on the instance that handled the publish, against a different Redis database or key prefix than the readers use.\n\nDiagnostics: Fetch the Redis key's TTL and value version immediately after a test publish, and compare with the SQL rowversion. Hit two API instances directly and compare the version in the payload. If Redis is already new and an instance is old, the stale copy is local. If Redis is old, the publish path never wrote it. Check logs for a failed DEL that was swallowed. Confirm key format, including tenant id, matches on both paths.\n\nFix: After the SQL commit, delete the shared key, or set the new value with the new rowversion. Do that from the outbox if the cache call must not live inside the SQL transaction. Bypass and remove the in-process cache for documents that can be recalled, or give it a TTL of a few seconds and a version check. Add an explicit invalidate on the recall path that does not wait for the normal publish screen. Return the version in the API response so a client can detect a stale body.\n\nPrevention: A test publishes a dose-form change and reads from a second instance within a second, expecting the new version. Alert if a served cache version is older than the SQL version by more than a small grace period. TTL stays at 10 minutes as a safety net, and the design review treats \"we will just lower the TTL\" as a missed invalidation bug.",
+    "followUps": [
+      "How do you tell a local cache from a stale Redis key? — Read Redis directly after the publish. If Redis is new and an API node is old, that node has a private copy.",
+      "Why not only cut the TTL to 30 seconds? — You still serve a wrong dose form for 30 seconds, and you multiply SQL reads. Invalidation is the correctness path.",
+      "When should the cache delete happen relative to commit? — After the SQL commit succeeds, via the request or an outbox, so a rollback cannot delete a key you still need."
+    ]
+  },
+  {
+    "id": "sd-034",
+    "topicId": "system-design",
+    "title": "The inspector's audit query times out",
+    "prompt": "An inspector filters the audit trail for one site and a two-year range, and the query times out on the primary. How do you make that question answerable?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "audit-log",
+      "sql-server",
+      "scenario"
+    ],
+    "spokenAnswer": "A two-year scan on the primary is the wrong tool and the wrong place. I would confirm the predicate can seek, move the inspector's workload to a replica, and make them narrow by patient or order before we open a two-year window. I would not add NOLOCK to an audit query. A dirty read is not something I can defend in a GxP review. If the table is tens of millions of rows, the index and the partition have to match the question or the question has to change.",
+    "explanation": "Clarify: I ask for the exact filter, the timeout, whether the query runs on the primary, how many rows that site has in two years, and whether the UI issues a COUNT as well as the page. I ask what the inspector is actually trying to prove. Often it is one order or one actor, and the two-year unfiltered grid is the product getting in the way.\n\nHypotheses:\n- The predicate is not seekable, for example a function on the timestamp or a leading column that does not match the filter, so SQL scans the partition.\n- The query is seekable but still returns hundreds of thousands of rows to the API, which then times out while serializing them.\n- The primary is busy with morning writes, and this scan is evicting the buffer pool and waiting on IO.\n\nDiagnostics: Look at the actual plan in Query Store for scans versus seeks, logical reads, and the wait type. Check the index against the WHERE and ORDER BY. If the leading key is TenantId and the filter is only a date, the seek is weak. Estimate rows for that site: at 12 million rows a year product-wide, one large site might still be millions. Capture whether the command comes from the inspector role and which database it hits.\n\nFix: Require a selective predicate, patient, order, or actor, and keyset-page the result. Add the index that matches that predicate plus time. Point the inspector connection at a readable secondary so the scan cannot take the write buffer pool. Partition by month so a bounded range touches a subset of partitions. Precompute a daily count if the UI needs a number. Set a command timeout that fails in seconds with a clear message, not at 30 seconds after the primary is already hurt.\n\nPrevention: The audit UI does not offer an unbounded export. Large extracts run as a job with a row cap and a completion notice. A test asserts the plan for the supported filters is a seek. NOLOCK and READ UNCOMMITTED stay out of the audit code path.",
+    "followUps": [
+      "Why is NOLOCK indefensible here? — An audit result that includes uncommitted or half-rolled-back rows is not a record you can stand behind in an inspection.",
+      "Why move the query to a replica? — A large read should not evict the pages the order-save path needs on the primary.",
+      "What filter do you require before a long date range? — A patient, an order, or an actor, so the index can seek instead of walking two years of the site."
+    ]
+  },
+  {
+    "id": "sd-035",
+    "topicId": "system-design",
+    "title": "Search results include another clinic's patients",
+    "prompt": "A patient search in clinic A returns a row that belongs to clinic B. How do you contain it and change the index design so a missing filter fails closed?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "multi-tenancy",
+      "search",
+      "scenario"
+    ],
+    "spokenAnswer": "This is a cross-tenant disclosure until proven otherwise. I would disable search or force a tenant predicate immediately, confirm whether clinic A could open the chart or only see a name in a list, and treat the logs as part of the incident. The design fix is a search pipeline that cannot build a query without a tenant id, documents that are rejected at index time when the tenant is missing, and a test that clinic A's token never retrieves clinic B's document. A shared index is allowed only if that constraint is mechanical.",
+    "explanation": "Clarify: I ask whether the user could open the chart or only saw a hit, which environment, when it started, and whether search was recently moved to a shared Azure AI Search or Elasticsearch index. I ask for the raw query the API sent, with secrets removed and the patient identifiers redacted in our notes. I want to know if B's document has a tenant field at all.\n\nHypotheses:\n- The query builder omits the tenant filter when the search box is empty or when a new code path calls the client directly.\n- Documents were indexed without a tenant id, so a filter for A does not exclude them, depending on how the engine treats missing fields.\n- The index is shared and a bug uses a clinic name from the request body instead of the tenant id from the token.\n\nDiagnostics: Replay the query in a non-production clone of the index and inspect the filter. Compare the token's tenant with the filter that was logged. Fetch the document by id as an admin and read its tenant field. Search API logs for queries with no tenant clause. Count documents missing the field. Check authorization on the subsequent chart GET separately. A leaked name in search and an open chart are different severities of the same family, and both are incidents.\n\nFix: Stop the bleeding with a feature flag that refuses to query if the tenant filter is absent, deployed as a configuration change if that gate already exists, or as an emergency patch if it does not. Reindex or delete documents with a missing or wrong tenant. Build the filter from the authenticated tenant only. Add an ingestion reject for documents without a tenant. If the contract for the large health system requires it, give them a separate index so a filter bug in the pool cannot reach them.\n\nPrevention: An automated test indexes one document in A and one in B and asserts A's token gets only A, including the empty-query case. The query type does not expose a tenant property the caller can set. A metric counts search requests whose filter tenant does not match the token, and the count must stay at zero.",
+    "followUps": [
+      "Where must the tenant id come from? — The authenticated token. A tenant id in the body or the query string is attacker-controlled and cannot be the boundary.",
+      "What do you do with documents that have no tenant field? — Remove them from the index and reject them at ingestion. A missing field must not match a clinic filter.",
+      "When do you give a tenant its own index? — When the contract or the blast radius requires it, especially for a health system that must not share a query domain with the pool."
+    ]
+  },
+  {
+    "id": "sd-036",
+    "topicId": "system-design",
+    "title": "The API returns success while the queue grows",
+    "prompt": "Order posts return 202 in about 80 milliseconds, but the oldest pharmacy message is now 12 minutes old and growing. What is broken, and what do you tell the clinician?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "backpressure",
+      "queues",
+      "scenario"
+    ],
+    "spokenAnswer": "The API is healthy and the workflow is not. A 202 means we stored the order and the intent to tell the pharmacy, not that the pharmacy has it. I would page on the age of the oldest message, not on API CPU, find whether consumers are down, slow, or stuck behind a poison message, and stop accepting new deferrable work if the age crosses the budget we promised. The clinician should see the order as accepted locally and not yet acknowledged by the pharmacy, with a visible state, rather than a success that implies the dose is already in flight.",
+    "explanation": "Clarify: I ask what 202 was supposed to mean in the UI copy, what the pharmacy SLO is, how many consumers are running, and whether the backlog is one tenant or every tenant. I ask for the oldest message age and the dequeue rate. Twelve minutes against a two-minute saga budget is already a broken promise, even if the API p99 looks excellent.\n\nHypotheses:\n- Consumers are down or failing health checks, so the outbox or the broker is only growing.\n- A poison message is blocking a session or a partition, and everything behind it in that sequence waits.\n- Consumers are up but slower than the arrival rate, for example pharmacy calls taking 5 seconds with only 4 workers, while arrivals are 20 per second.\n\nDiagnostics: Read the oldest-message age and the count. If the count is high and age is low, you may be keeping up. Age is the SLO. Check consumer lag, dead-letter count, and in-flight locks. Look at one stuck message's failure reason. Compare arrival rate to successful completion rate over 5 minutes. If completions are zero, it is an outage of the worker. If completions are 4 per second against 20 arriving, it is capacity. Trace one order id from the outbox row to the pharmacy client span.\n\nFix: Restore consumers if they are down. Move a poison message aside so its successors can run, and keep the order in a visible failed state. If the workers are simply too slow, add consumers up to the pharmacy's rate limit, or slow the producers. When age exceeds a couple of minutes, shed or queue the non-clinical producers first. Do not change the 202 into a fake 200. Change the UI to the real state machine: stored, sent, acknowledged, failed.\n\nPrevention: Alert when oldest age exceeds 60 seconds for pharmacy and page at 2 minutes. Publish the meaning of 202 in the API contract. A drill that pauses consumers must light the alert and must not leave the order screen saying \"sent to pharmacy.\" Capacity for the worker pool is part of the same worksheet as the API, because a fast accept with a slow drain is a growing outage.",
+    "followUps": [
+      "Why is oldest-message age a better page than queue depth? — A deep queue that is draining in seconds is fine. A short queue that is not moving is not. Age measures the promise.",
+      "What should the screen say while the message sits for 12 minutes? — That the order is stored here and not yet acknowledged by the pharmacy, which is the truth the 202 actually guaranteed.",
+      "What do you do with one poison message in a session? — Move it aside, keep the order visible as failed, and let the messages behind it continue."
+    ]
+  },
+  {
+    "id": "sd-037",
+    "topicId": "system-design",
+    "title": "Requests wait on SQL connections, not CPU",
+    "prompt": "Chart reads spend about four seconds waiting for a SQL connection while SQL CPU stays near 15 percent and the API CPU stays near 20 percent. Where do you look, and what limit is wrong?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "connection-pool",
+      "sql-server",
+      "scenario"
+    ],
+    "spokenAnswer": "The requests are waiting for a permit the database will not give them, or for a permit their own pool will not give them, and nobody is burning CPU because they are blocked. I would compare client pool waits with sessions on SQL and with lock waits. Eight API instances with a pool of 100 is 800 sessions, which is enough to queue behind one uncommitted transaction or to hit a worker limit while the CPUs look bored. I would cap the pools to what SQL can actually run, find the session that is holding everyone, and only then talk about more cores.",
+    "explanation": "Clarify: I ask when it started, whether all routes wait or only chart reads, how many API instances are live, and the configured max pool size. I ask if a report or a migration was running. I want one slow trace that shows the four seconds before the command starts, not inside the command.\n\nHypotheses:\n- The client pools are exhausted by connections checked out and not returned, so new reads wait up to the connection timeout.\n- SQL has a worker or session limit and is refusing or queuing logins while CPU stays low because the work never starts.\n- A single transaction holds a lock, many sessions are blocked on it, and they occupy the pools so unrelated reads cannot get a connection. CPU stays low because blocked sessions do not run.\n\nDiagnostics: On the API, look at ADO.NET pool statistics or the provider's logs for wait times and timeouts. On SQL, count sessions by database and by host, and look at sys.dm_exec_requests for wait types. LCK_M_* points at the blocker. A large number of sleeping sessions points at a leak or at a pool that is simply too big and pinned by ORMs holding connections during external HTTP calls. Compare 8 times the max pool size with the SKU's worker limit. Query Store will look quiet if the commands never start, which is itself a clue.\n\nFix: Set max pool size to a number the database can serve, for example 40 per instance if the SKU is comfortable around 300 active workers, and fail fast when the pool is busy. Find and commit or kill the blocker if a lock is the cause. Stop holding a connection across a pharmacy HTTP call. If sessions are leaked, fix the undisposed context. Do not raise the pool to 500. That adds more waiters.\n\nPrevention: Dashboards show pool wait time next to SQL CPU so this shape is recognizable. A test fails if a request scope opens a connection and then awaits an outbound HTTP call before disposing it. The capacity worksheet includes sessions, not only queries per second.",
+    "followUps": [
+      "What does low CPU plus pool wait usually mean? — Sessions are blocked or queued, so work is not on a CPU. Adding cores does not create more useful execution.",
+      "Why is raising max pool size a trap? — You add more sessions for SQL to schedule or for a lock to block, and the client waits in a bigger crowd.",
+      "What code pattern occupies a connection without using SQL? — Awaiting an external HTTP call inside a scope that already opened a DbContext and has not disposed it."
+    ]
+  },
+  {
+    "id": "sd-038",
+    "topicId": "system-design",
+    "title": "One tenant's export saturates the shared pool",
+    "prompt": "One clinic starts a full-history export and chart opens for the other clinics on that database slow from 50 milliseconds to about 2 seconds. How do you isolate the damage?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "noisy-neighbor",
+      "multi-tenancy",
+      "scenario"
+    ],
+    "spokenAnswer": "The export is a scan that is evicting the buffer pool and occupying workers everyone else needs. I would kill or throttle that one session, move exports onto a replica or a queue with a concurrency of one or two, and keep interactive chart reads on the primary. I would not raise the database SKU every time someone clicks Export. If this clinic does this daily and is large, they are telling us they no longer fit the pool.",
+    "explanation": "Clarify: I ask which clinic, whether the export is one query or many, how large their history is, and whether p99 moved for every tenant on that database or only for tenants that share it. I ask if Resource Governor or a read replica already exists. I want the wait stats during the window.\n\nHypotheses:\n- The export is a table scan or a series of large reads on the primary, and PAGEIOLATCH waits climb for everyone as the buffer pool churns.\n- The export holds a fat transaction and readers block on locks, so the wait is LCK rather than IO.\n- The export uses the same API connection pool, so interactive requests wait for a connection while 20 export commands sit checked out.\n\nDiagnostics: Identify the session, its login, and its tenant from the application name or session context. Look at reads, granted memory, and wait type. Compare buffer-pool hit ratio before and during the export. If hit ratio falls off a cliff and PAGEIOLATCH rises, it is cache pollution. If readers block on the export's locks, it is the transaction. Check which application pool the commands came from. Confirm other databases on other pools stayed fast, which localizes it to the shared primary.\n\nFix: Stop the running export or cap it. Serve exports from the readable secondary, with a concurrency limit of 2 and a row cap that forces filters. Put an API bulkhead around the export route so it cannot take the interactive pool. If the tenant is above the 30 percent threshold, schedule their move to a dedicated database. A bigger SKU is a bridge if the export cannot be stopped and the clinics are down, not the design.\n\nPrevention: The export button enqueues work. It does not open a multi-minute reader on the primary. Resource Governor can cap the export workload group's CPU and memory if you stay on one server. The SLO for interactive reads is measured per tenant, so one clinic's button cannot hide inside a healthy average.",
+    "followUps": [
+      "Which wait type points at buffer-pool pollution? — PAGEIOLATCH rising while the buffer-pool hit ratio drops, with one session reading far more pages than the others.",
+      "Why is a larger SKU only a bridge? — The next unscoped export fills the larger cache too. Isolation and a replica fix the contention, not only the headroom.",
+      "What concurrency do you allow for exports? — A small fixed number, on the order of one or two on the replica, so a batch cannot become an interactive outage."
+    ]
+  },
+  {
+    "id": "sd-039",
+    "topicId": "system-design",
+    "title": "Design for the effect, not exactly-once",
+    "prompt": "A teammate wants the pharmacy integration to be exactly-once. What do you promise instead, and which two mechanisms make the clinical effect happen once?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "idempotency",
+      "delivery",
+      "distributed-systems"
+    ],
+    "spokenAnswer": "I promise at-least-once delivery and an effect that is safe to retry. I do not promise exactly-once across our process, a broker, and a pharmacy HTTP API. The two mechanisms are an outbox, so we do not lose the intent after we commit the order, and an idempotency key the pharmacy honors, so a second send does not reserve a second vial. Our consumer also records the key it has finished, so a redelivered message does not call pharmacy twice from our side. The user-visible result is one reservation. The network may have carried the request more than once.",
+    "explanation": "Exactly-once is a phrase that collapses three different problems: not losing a message, not duplicating a message, and not duplicating a side effect in someone else's system. You can get close to the first two inside one log, the way a broker replicates a record. You cannot get a distributed transaction with a pharmacy that only offers HTTP. If their reservation endpoint is not idempotent, no relay setting on our side creates exactly-once. You have to design the effect.\n\nThe outbox is how the intent survives our crash. The order and the \"reserve stock\" message commit together. A relay publishes until the broker accepts. That is at-least-once. The inbox, or a processed-key table, is how our consumer ignores a redelivery after we have already done the work. The pharmacy's idempotency key is how their system ignores a duplicate if we crashed after they succeeded and before we recorded that fact. Those windows are real. Closing them requires the other side to cooperate. If they will not, you need a reconciliation report, not a stronger adjective.\n\nSay the residual risk with numbers. A duplicate request that arrives inside their 24 hour idempotency window becomes one reservation. A duplicate that arrives after they forgot the key becomes two, unless a business unique rule saves you, such as one active reservation per order id. I would rather depend on that stable business key than on a short memory in a cache. Reconciliation every 15 minutes compares our accepted orders with their reservations and raises the mismatches, which on a healthy day should be zero. That job is part of the design. It is how you detect that the promise drifted, and it is a better sentence in a design review than \"exactly-once.\"",
+    "followUps": [
+      "What does the outbox guarantee that a publish after commit does not? — The intent is in the same commit as the order, so a crash cannot leave an order with no message or a message with no order.",
+      "What must the pharmacy provide for the effect to be once? — An idempotent reservation keyed by our order id, or a unique rule that rejects a second active reservation for that order.",
+      "What catches a duplicate they forgot to dedupe? — A reconciliation of our accepted orders against their reservations, run on a short interval, with mismatches treated as incidents."
+    ]
+  },
+  {
+    "id": "sd-040",
+    "topicId": "system-design",
+    "title": "Event sourcing a chart versus an append-only audit",
+    "prompt": "Someone proposes event sourcing the entire patient chart so history is free. When would you accept that, and when is an append-only audit beside a normal row the better design?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "event-sourcing",
+      "audit-log",
+      "gxp"
+    ],
+    "spokenAnswer": "I would event source a workflow with real transitions, such as an order moving from pending to reserved to accepted, because the events are the state and a projection can be rebuilt. I would not event source the whole chart. Clinicians edit notes, sign documents, and correct mistakes, and an inspector wants the current signed note plus a trail of what changed. That is a normal row plus an append-only audit. Event sourcing the chart gives you a rebuild problem, a privacy problem when you must correct or restrict a fact, and a query model you have to build anyway. History is not free if every screen becomes a fold over thousands of events.",
+    "explanation": "Event sourcing stores facts as an append-only log and derives current state by folding them, usually into a projection with snapshots. It pays off when the transitions are the business, the log is the system of record, and you genuinely rebuild projections. An order saga is a fair example. Snapshot every hundred events so a load is not a fold of ten thousand messages. Consumers use the projection, not the raw fold, for the p99 you promised on the screen.\n\nA chart is a poor fit for making the log the only record. A signed note is a document with a current body. Corrections happen. Under a GxP expectation you do not rewrite history, but you also do not make a clinician assemble today's note by replaying a year of keystrokes. Store the current document, store the audit as field-level changes or as immutable versions, and link them. A version table of the note, append-only, plus the current pointer, gives you history without forcing every read through the fold. If a projection is useful for the timeline, feed it from those committed versions.\n\nPrivacy and correction are where full event sourcing of PHI gets expensive. A restriction or a wrong identity merged into the log cannot always be \"another event\" if the old payload itself must become unreadable. Crypto-shredding a key per patient can erase payloads and also erases your ability to rebuild, which you then have to reconcile with retention and legal hold. An audit table with a purge job that understands hold flags is easier to explain to an inspector. I would accept event sourcing for the order and the saga, with the log retained under the same rules as the record. I would reject it as the storage engine for the entire chart unless the team has already operated a projection, a snapshot, a rebuild, and a correction story in production for something smaller.",
+    "followUps": [
+      "What makes an order a better event-sourced aggregate than a chart note? — Its state is a short list of business transitions, and a projection of the current status is cheap to rebuild and easy to snapshot.",
+      "How do you keep history of a signed note without event sourcing? — Immutable versions or an append-only audit of field changes, plus a current row that screens actually read.",
+      "What privacy action is hard when the log is the only copy? — Making an old payload unreadable without destroying the ability to rebuild state you are still required to retain."
+    ]
+  },
+  {
+    "id": "sd-041",
+    "topicId": "system-design",
+    "title": "Cells so one tenant class cannot sink the fleet",
+    "prompt": "When would you put a health system in its own cell, meaning its own API deployment, database, and cache, instead of only its own database?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "cells",
+      "isolation",
+      "multi-tenancy"
+    ],
+    "spokenAnswer": "A dedicated database stops their queries from taking our buffer pool. It does not stop their traffic from filling the shared API process, the shared Redis, or a bad deploy we push to everyone. I would give a cell to a tenant that is large enough to need its own scale and its own failure domain, or whose contract says our release train cannot touch them on the same day. For about 200 small clinics I would keep one shared cell with pooled databases. Four cells of fifty tenants is a later move, not the first diagram, because every cell is a deploy, a dashboard, and a migration you must not forget.",
+    "explanation": "A cell is a full copy of the stack that serves a subset of tenants: gateway route, API deployment, SQL, Redis, and the worker that drains that cell's queue. The point is blast radius. A bad build rolls through one cell, you watch its SLO, and the other cells stay on the old build. A Redis outage takes that cell's cache, not the product. A noisy tenant can no longer exhaust the shared connection pool of a process that also serves everyone else.\n\nThe cost is linear in things people forget. Migrations must hit every cell, and a cell you skipped is a silent schema drift. Connection strings, key vaults, and dashboards multiply. A global feature that joins tenants, such as a cross-clinic quality report, becomes an offline pipeline instead of a SQL join. I would not start here to look sophisticated. I would start with a dedicated database inside the shared cell, which solves the buffer-pool problem from the export incident, and I would split a cell when one of three numbers shows up: the tenant is above roughly 30 percent of API CPU as well as database CPU, a contract requires an independent release window, or an incident review shows a shared process pool as the reason a second customer went down.\n\nRouting sits at the edge. The token's tenant id maps to a cell in a table the gateway caches, with a short TTL, on the order of 30 seconds, so a move is possible without a deploy. Moves are the hard part. You copy data, dual-write or replicate, checksum row counts and a sample of clinical hashes, then cut the route. During the cut that tenant is read-only for a few minutes. You do not live-rehash patients at request time. Operationally I want the same artifact version available to every cell and a screen that shows which cell is on which build. A fleet that has drifted is how you get a bug that only the regulated tenant still runs.",
+    "followUps": [
+      "What does a dedicated database not isolate? — The shared API process, the shared cache, and a deploy that rolls to every tenant at once.",
+      "What extra work appears the day you have four cells? — Every migration, secret, dashboard, and alarm has to cover all four, or one cell drifts.",
+      "How do you move a tenant between cells? — Copy, checksum, a short read-only cutover, then a routing change. Not a live reshuffle of primary keys on the request path."
+    ]
+  },
+  {
+    "id": "sd-042",
+    "topicId": "system-design",
+    "title": "Retention, legal hold, and deleting PHI",
+    "prompt": "How do you design deletion and retention for PHI so a legal hold, a six-year policy floor, and a request to erase data do not corrupt the audit trail?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "retention",
+      "phi",
+      "legal-hold"
+    ],
+    "spokenAnswer": "I separate the current clinical row, the audit trail, and the backups, and I put a hold flag in front of every purge. The HIPAA documentation floor we design around is six years, and the chart itself follows the stricter state or sponsor rule we were given, which in this product is ten years. A legal hold stops the clock for that patient or that matter. An erase request does not delete audit rows that we are still required to keep, and it does not mean someone runs DELETE against history. When retention has truly expired and nothing is on hold, a job purges in batches and writes an audit row of the purge. If we must make a payload unreadable earlier, we destroy that patient's data key only after the hold and retention checks pass.",
+    "explanation": "People say \"delete\" and mean four different operations. A clinician corrects a dose: that is a new audit row, not a purge. A patient asks us to stop using data: that is a workflow with compliance, not a cascade delete, and it may be limited by a record-retention duty. A matter is in litigation: a hold flag on the patient, the tenant, or the date range, and the purge job skips those keys. A row has passed retention and is not on hold: the job may remove the payload. Mixing these up is how a helpful engineer destroys evidence on a Thursday.\n\nThe purge job is a designed component. It selects keys whose retention date is past and whose hold flag is clear, deletes or crypto-shreds in batches of a few thousand, and inserts an audit event that says what class of data was removed, when, and under which policy version. It does not rewrite older audit rows to hide the fact that a dose once existed, if the rule says the trail remains. Crypto-shredding, destroying the data encryption key for that patient's content, makes blobs and backups of those payloads unreadable. That is powerful and dangerous. A backup taken yesterday is still readable to anyone who has the key, so key destruction has to include every copy of the key, and a hold means you must not destroy it. Say that in the runbook or the backup will outlive the erasure.\n\nOperational numbers belong in the design. Retention sweep nightly, batch size a few thousand, dry-run report first that lists counts by tenant and is reviewed when the count jumps. Audit partitions older than policy can be detached only by that job. Application roles still cannot update or delete audit rows directly. An erase API, if product requires one, enqueues a case for the privacy workflow and returns 202. It does not drop a row in the request. I would rather explain a queue and a hold check to an auditor than explain a cascade that ran inside a web request and timed out halfway through a chart.",
+    "followUps": [
+      "What does a legal hold stop? — The purge job and any key destruction for the patients or dates on hold. It does not stop new clinical writes or new audit rows.",
+      "Why is destroying a data key not a casual erase? — Every backup and replica that still has the key can read the payload. A hold means you must keep the key.",
+      "What does the purge job write so the purge itself is attributable? — An audit event with the policy version, the time, and the class of data removed, in batches you can reconcile."
+    ]
+  },
+  {
+    "id": "sd-043",
+    "topicId": "system-design",
+    "title": "Rules when two regions accept the same chart",
+    "prompt": "Write the conflict rules for a chart that both regions might change, and say which conflicts a computer may settle and which must go back to a clinician.",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "conflict-resolution",
+      "multi-region",
+      "healthcare"
+    ],
+    "spokenAnswer": "I would still prefer one writer. If the business forces two regions to accept writes, the computer may auto-merge only fields we have called commutative, such as a set of tags with a last-writer time that is not clinical. A dose, an allergy, or a signed note is a conflict a person must see. The rule is compare-and-swap on a version. The loser gets a 409 and the two versions. We do not last-write-wins a dose because the later timestamp was a clock and not a clinical decision.",
+    "explanation": "Approach: classify fields before you talk about CRDTs. Commutative, low-harm fields can carry a per-field version and merge by a deterministic rule you can test. Clinical fields use a single version vector or a rowversion per aggregate, and a write must cite the version it read. If the stored version does not match, the write does not apply. The response contains enough of both copies for a clinician to choose, and it never contains a blended dose the system invented.\n\nClocks are a trap. Region A and region B can both believe they are one second ahead. Last-write-wins by wall clock will drop a dose change that happened to have the earlier timestamp, and you will not notice until pharmacy fills the wrong one. If you need an ordering for non-clinical fields, use a per-aggregate counter issued by the primary of that aggregate, which is another way of saying you reintroduced a writer. Be explicit. Hybrid logical clocks do not make a dose commutative.\n\nThe snippet is the policy I would put in the design review, not a library. It also names the user experience: 409, both versions, no silent retry that replays the stale body. An automatic retry of a conflict is how you loop. The client loads the new version and a person submits again, with a new idempotency key because the clinical intent may have changed. Measure conflicts. If more than a small fraction of saves, say 0.1 percent, conflict during a normal week, the regions are both hot writers and the design is wrong. Fail back to a single writer instead of teaching clinicians to live in a merge UI.",
+    "code": "Conflict policy for a chart aggregate\n\nClinical fields (dose, allergy, signed note, order status)\n  required: client sends version it read\n  if stored version differs: reject 409, return both versions, do not merge\n  if stored version matches: commit, increment version, append audit\n  never: last-write-wins by wall clock\n\nNon-clinical fields (UI preference, non-regulated tag set)\n  merge: per-field version, higher version wins\n  tie on version: lower region id wins, so the result is deterministic\n  audit: still append, but do not page a clinician\n\nAny 409\n  client must not retry the same body\n  a person reloads and submits a new intent with a new idempotency key\n\nWeekly signal\n  if clinical conflicts exceed 0.1% of saves, stop dual-writing that aggregate",
+    "codeLanguage": "text",
+    "followUps": [
+      "Why is wall-clock last-write-wins unsafe for a dose? — The later clock is not the later clinical decision. The earlier write can be the one a clinician still intends, and it disappears silently.",
+      "What may the system merge without a person? — Only fields you classified as non-clinical and commutative, with a deterministic tie-break and an audit row.",
+      "What metric sends you back to a single writer? — Clinical conflicts above about 0.1 percent of saves in a normal week, which means dual-writing is now the product."
+    ]
+  },
+  {
+    "id": "sd-044",
+    "topicId": "system-design",
+    "title": "Both regions accept writes after the link drops",
+    "prompt": "The link between two regions fails, and both API stacks keep accepting medication orders for six minutes. How do you stop the bleeding and reconcile?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "split-brain",
+      "disaster-recovery",
+      "scenario"
+    ],
+    "spokenAnswer": "Both sides were writers, which means we had no fence. I would make one side read-only immediately, pick the side that can see the witness, and stop the other from committing. Then I would freeze the window of orders that exist on only one side and reconcile them with a person and with the pharmacy, not with a timestamp merge. Six minutes of dual writes is a clinical reconciliation, not a replication delay.",
+    "explanation": "Clarify: I ask whether both regions are still accepting POSTs, when the link alert fired, whether a witness or a lease exists, and how many orders were committed on each side during the six minutes. I ask if pharmacy has reservations for both copies. I want the count before anyone runs a merge script.\n\nHypotheses:\n- Each region promotes itself because the health check only looks at local SQL, so a partition looks like \"the other side is dead.\"\n- A lease expired and two owners were granted because the lease system was in the partitioned region.\n- An operator followed a failover runbook in one region while the other region had not been fenced.\n\nDiagnostics: Compare write timestamps and ids on both primaries for the six-minute window. Count orders present on A only, B only, and both. Check the witness or blob lease history to see if two owners overlapped. Look at gateway logs to see which region received clinician traffic. Pull pharmacy reservations for those order ids. Do this from a read-only session so the act of investigating does not create more rows.\n\nFix: Fence. The region that cannot refresh the lease or see the witness switches its API to read-only within seconds, not after a meeting. If both already wrote, choose a survivor, set the other to read-only, and export the divergent orders into a reconciliation queue. A person compares dose, patient, and pharmacy state. Automatic merge is limited to orders that are byte-identical. Everything else stays unreleased until someone signs it. Tell pharmacy which reservation to keep if they received two.\n\nPrevention: A single writer lease with a witness in a third failure domain, renewed more often than its expiry, for example renew every 5 seconds and expire at 15. Failover automation refuses to promote unless it holds the lease and the old writer has been fenced or has expired. A game day partitions the link and asserts that the side without the witness returns 503 on POST within the expiry window. Dual writers for medication orders do not stay in the design.",
+    "followUps": [
+      "What makes a local health check promote both sides? — Each side sees its own database as healthy and the peer as gone, so both decide they are the primary.",
+      "Which orders can merge without a clinician? — Only those that are identical on both sides. Different doses or different patients stay in a queue for a person.",
+      "What should the side without the witness do? — Stop accepting writes within the lease expiry, on the order of 15 seconds, and serve read-only until it can see the witness again."
+    ]
+  },
+  {
+    "id": "sd-045",
+    "topicId": "system-design",
+    "title": "A backfill rewrites rows an auditor already signed",
+    "prompt": "A migration backfills a new dose unit by updating historical order rows in place, including rows from a study an auditor already reviewed. Why is that a GxP defect, and what do you run instead?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "gxp",
+      "audit-log",
+      "scenario"
+    ],
+    "spokenAnswer": "An in-place update replaces the value the auditor relied on. The database now says the past was always the new unit, and unless the audit trail captured every old value perfectly, we have altered a record. I would stop the migration, restore the prior values from the backup taken immediately before it, and reapply the change as new corrective rows that leave the original intact. A backfill on regulated history is a change-control event, not a quiet UPDATE.",
+    "explanation": "Clarify: I ask whether the migration has committed, whether it touched only a working table or also signed and audited rows, whether a backup was taken immediately before, and whether the auditor's evidence package cites those order ids. I ask who approved the script. I want the row counts and a sample of before images if they exist anywhere.\n\nHypotheses:\n- The script ran UPDATE on the order table and rewrote history, so current and past reads show only the new unit.\n- The script also updated the audit table to stay consistent, which destroys the trail on purpose.\n- The script wrote new rows but a report still reads the mutated original, so the evidence and the system disagree.\n\nDiagnostics: Compare the backup or the temporal history, if you have it, with the current rows for a sample of audited order ids. Look at the migration text for UPDATE and for any write to the audit table. Check whether the application role was able to update audit rows, which would be its own finding. Identify the transaction time and the login. Count affected rows. Do not run a \"fix\" update on top until you know which copy is the original.\n\nFix: If the transaction is still open, roll it back. If it committed and a pre-change backup exists, restore the affected tables to a side database and copy original values back under a controlled script, or restore in place if the window is short and the business accepts the downtime. Then apply the unit change as a new version: original row unchanged, new row or a correction event with old value, new value, actor, reason, and a link to the change-control record. Reports that an auditor will re-read must show both.\n\nPrevention: The application role has no UPDATE or DELETE on audit tables and no permission to rewrite signed clinical snapshots. Migrations that touch historical regulated rows require a second reviewer, a backup taken immediately before, a dry run on a restore that checksums counts, and a quality record. CI rejects a migration with an UPDATE against those tables unless a named waiver file exists. The design default is append a correction, never rewrite the past.",
+    "followUps": [
+      "Why is updating the audit row to match the backfill worse? — It erases the previous value and the fact of the alteration. The trail becomes the story the script wanted.",
+      "What do you attach to the corrective row? — The old value, the new value, the actor, the reason, and the change-control id an inspector can open.",
+      "What permission would have made the bad update impossible? — No update or delete on the audit table and on signed snapshots for the application and migration role."
+    ]
+  },
+  {
+    "id": "sd-046",
+    "topicId": "system-design",
+    "title": "Failover returns, but fifteen minutes are gone",
+    "prompt": "You failed over to the secondary region in eight minutes, inside a 30 minute RTO, and then discovered the new primary was missing about 20 minutes of orders. The RPO is 15. What happened, and what do you change?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "disaster-recovery",
+      "rpo",
+      "scenario"
+    ],
+    "spokenAnswer": "We met a clock and missed the contract. RTO was fine at eight minutes. RPO was not, because we promoted a replica that was about 20 minutes behind. I would stop further writes that assume that gap is empty, recover the tail of the old primary's log if any of it still exists, and reconcile the missing window with pharmacy. Then I would change automation so a replica past 15 minutes of lag cannot be promoted without an explicit, named decision. Fast failover to a stale database is how you lose orders and think you did well.",
+    "explanation": "Clarify: I ask for the last hardened LSN on the old primary, the LSN we promoted, the measured redo lag at the decision, and whether the old primary's log disk is still readable. I ask how many orders and pharmacy messages fall in the gap. I ask who or what clicked promote. Eight minutes is the RTO story. The missing twenty minutes is the RPO story. They are different numbers.\n\nHypotheses:\n- Async lag was already over 15 minutes and the runbook did not check it.\n- Log backups or the replication link stalled, the alert was ignored, and the lag grew during the incident before promotion.\n- We promoted the right kind of replica but the wrong one, a geo-replica used for reporting that was never inside the RPO target.\n\nDiagnostics: Read the replica's redo queue and last commit time from the moment of promotion, not from memory. Compare max(order time) on the new primary with the old primary if it is still mountable. List order ids in the gap from application logs or from the pharmacy, which may have reservations our new primary does not know about. Check the alert history for lag warnings in the hour before the incident. Confirm whether tail-log backup is still possible. That possibility expires if someone starts the old primary as a writer again.\n\nFix: Fence the old primary so it cannot diverge further, and take a tail-log backup if the storage allows it. Restore that tail to recover the gap, or, if the tail is gone, build the gap list from pharmacy and from outbox relays that lived in the old region. Each missing order is reconciled by a person. Do not let clinicians keep writing on the new primary until you know whether recovered rows will collide with new ones. Communicate the data-loss window as 20 minutes, not as a successful eight-minute failover.\n\nPrevention: Automation reads lag and refuses promotion when it exceeds the RPO. The alert fires at 10 minutes of lag so there is time to repair replication before a disaster. A quarterly game day promotes only when lag is under the bar and records the evidence. The status report for an incident has two lines, RPO achieved and RTO achieved, and a green RTO cannot hide a red RPO.",
+    "followUps": [
+      "Why can an eight-minute failover still breach the contract? — The contract also limits data loss to 15 minutes. Promoting a replica that was 20 minutes behind misses that limit.",
+      "What do you try to capture from the old primary first? — A tail of its log, after fencing it, so the gap can be restored instead of rebuilt from memory.",
+      "What must automation compare before it promotes? — Replica lag against the 15 minute RPO. If the lag is worse, it stops and asks for a named decision."
+    ]
+  },
+  {
+    "id": "sd-047",
+    "topicId": "system-design",
+    "title": "A cache key without the tenant serves the wrong chart",
+    "prompt": "Chart summaries are cached under chart:{patientId}. A clinician in clinic A receives clinic B's summary for a few minutes. How does the key design allow that, and what do you change?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "caching",
+      "multi-tenancy",
+      "phi"
+    ],
+    "spokenAnswer": "The cache key is not tenant scoped, so two clinics that share a patient id, or a bug that looks up the wrong tenant and then caches under a bare id, will serve the other clinic's PHI until the TTL expires. I would flush that key pattern, add the tenant id to every key, and refuse to read or write a chart cache entry that does not match the caller's tenant. A few minutes of the wrong chart is a disclosure. I would not wait for the ten-minute TTL to clean it up.",
+    "explanation": "Clarify: I ask whether patient ids are unique globally or only inside a tenant, what the TTL is, whether A could open further PHI or only saw the cached summary, and when the key format last changed. I ask for a sample of keys in Redis and for the code path that builds them. I want to know if a support tool uses the same cache.\n\nHypotheses:\n- Patient ids are sequential per clinic, so clinic A's patient 100 and clinic B's patient 100 share chart:100.\n- Ids are globally unique, but a query bug loaded B's row without a tenant predicate and cached it under the patient id, which A later requested.\n- A background warmer used an admin connection and wrote keys without a tenant prefix.\n\nDiagnostics: Inspect the key and the payload's tenant id for the reported patient. Scan for the pattern chart:* and see whether any value's tenant does not match a prefix, which it cannot if the prefix is absent. Reproduce in a lower environment with two tenants and the same local patient id. Review the repository method for a missing tenant filter on the miss path, because the cache may be revealing a deeper authorization bug. Check access logs for clinic A opening clinic B's chart id.\n\nFix: Flush the unsafe keys now. Build keys as chart:{tenantId}:{patientId}. On read, if the payload tenant does not equal the token tenant, treat it as a miss, delete the key, and page. On write, set the key only after the SQL query has the tenant predicate. Authorization still runs before you return a cache hit, because a correct key does not prove this user may see this patient. If ids were not globally unique, add a composite uniqueness guarantee so the database cannot return the wrong row either.\n\nPrevention: A test writes one summary for tenant A and one for tenant B with the same local patient number and asserts the reads do not cross. A startup check or a lint fails if a cache key builder for PHI has no tenant segment. Metrics count payload-tenant mismatches and the only acceptable value is zero. TTL is not the mitigation you cite in the incident review.",
+    "followUps": [
+      "Why can this happen even when patient ids are GUIDs? — A query that forgets the tenant filter can cache B's row under an id A later requests. Uniqueness does not fix a missing predicate.",
+      "What do you do on a hit whose payload tenant disagrees with the token? — Delete the key, do not return the body, and alert. Then load from SQL with the tenant predicate.",
+      "Why is flushing not optional? — The bad keys are live disclosures until they expire. Waiting on a ten-minute TTL leaves the wrong chart in place."
+    ]
+  },
+  {
+    "id": "sd-048",
+    "topicId": "system-design",
+    "title": "A merger piles two health systems onto one shard",
+    "prompt": "Two health systems you already host as separate tenants merge, and product wants one tenant id on Monday. The combined load is about 70 percent of writes on one database. How do you design the move?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sharding",
+      "migrations",
+      "scenario"
+    ],
+    "spokenAnswer": "I would not hash their patients across random shards over a weekend and I would not point both at the smaller database on Monday morning. I would keep both databases, introduce a routing key of organization plus facility, and move load only after a checksum. If one primary must carry the merge immediately, I scale that primary up for the week so peak stays near 50 percent CPU, and I schedule the real split by facility. A merger is a data move with a clinical freeze window, not a configuration toggle.",
+    "explanation": "Clarify: I ask for the write rates of both tenants, the peak CPU of each database, whether patient identifiers collide, and whether Monday is a contract date or a preference. I ask if either system is under a GxP change freeze. I want the facility count, because that is the split key if one database cannot hold 70 percent.\n\nHypotheses:\n- Collapsing to the smaller tenant's database pushes it far past the CPU target and the morning peak pages you.\n- Patient ids or medical record numbers collide when forced into one id space, so a naive copy merges two humans.\n- A shared tenant id without a facility route makes every future shard move a big-bang cutover.\n\nDiagnostics: Add the two peaks rather than the two averages. If A peaks at 800 writes per second and B at 600, the combined peak is not 700 just because the days differ. Look at overlapping clinic hours. Sample identifier formats and counts of collisions in a restore. Measure each primary's CPU at peak. Read the change-control calendar before you promise a migration.\n\nFix: Stand up a routing table now: organization id and facility id to a database, defaulting to the current homes, so the application learns to route before any data moves. Scale up the database that will temporarily hold more, with a target around 50 percent CPU at the combined peak, as a bridge. Move one facility at a time during a short read-only window: copy, checksum row counts and a hash of key clinical columns, dual-read to verify, then flip the route. Do not merge MRNs in place. Map them. If Monday is only a branding date, the user interface can show one organization while the data still lives in two databases.\n\nPrevention: Capacity reviews treat a merger as a new tenant with the sum of peaks. The routing key is never a single mutable tenant id with no facility. Game days move a facility in a lower environment and record the minutes of read-only time, so the clinical team knows the window. A checksum mismatch stops the flip. There is no \"we will reconcile later\" on patient identity.",
+    "followUps": [
+      "Why is the combined peak not the average of the two peaks? — The clinics may be busy at the same time. You add the overlapping demand, or you measure it, before you size the target.",
+      "What do you verify before flipping a facility? — Row counts and a hash of key clinical columns, compared between source and destination, with a mismatch blocking the route change.",
+      "How can Monday's branding change ship while the data does not? — The UI shows one organization, and the router still sends each facility to the database that actually holds it."
+    ]
+  },
+  {
+    "id": "sd-049",
+    "topicId": "system-design",
+    "title": "Revoked consent is still served from the edge",
+    "prompt": "A patient revokes consent, but a previously issued link still downloads the consent PDF from the CDN for the rest of the day. How did the design allow that, and what window is acceptable?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "consent",
+      "cdn",
+      "phi"
+    ],
+    "spokenAnswer": "We cached a PHI document at the edge, or we handed out a long-lived URL, so revoke updated the database and not the copy the internet can still fetch. I would purge the edge object, reject the old URL, and stop putting consent documents on a CDN. The acceptable window is the remaining life of a short-lived signed URL, on the order of five minutes, not a 24 hour cache TTL. Anything already in someone's downloads folder is a different problem. Anything we are still serving is ours.",
+    "explanation": "Clarify: I ask how the link was minted, what Cache-Control and the CDN TTL were, whether the URL is a public blob path or a SAS, and whether the revoke API deletes the blob or only flips a column. I ask if the PDF contains only the consent or also identifiers and clinical context. I want a single request trace that still returns 200 after the revoke time.\n\nHypotheses:\n- The object is cached at the CDN with a long TTL, so origin revoke does not touch the edge copy.\n- A SAS or signed URL was minted for hours or days and does not consult the consent row on each download.\n- The browser or an email client cached the PDF, which we cannot purge, and we need to separate that from our edge still returning 200.\n\nDiagnostics: Request the URL after revoke and record the status, the Age and Cache-Control headers, and which host answered. If the CDN responds and the origin would now 403, the edge is the leak. Inspect the SAS expiry in the query string. Check the blob's existence. Search for other documents cached under the same rule, because consent is rarely the only PHI someone marked public by accident. Look at education content separately so you do not turn off a cache that was legitimately anonymous.\n\nFix: Purge the CDN path now and delete or replace the blob if the consent is no longer valid. Rotate the signing key if URLs were long-lived and widely copied, accepting that every outstanding link dies. Serve consent PDFs from the API or from a private blob with a user-delegation SAS that expires in about five minutes, Cache-Control: no-store, and no CDN rule. The download handler checks the consent row is still active before it mints the SAS. Anonymous pamphlets can stay on the CDN with a one hour TTL. PHI cannot.\n\nPrevention: A review rule blocks CDN caching for any container marked as holding PHI. A test revokes a consent and asserts the previous URL fails within the SAS lifetime, not the next day. Alerts fire on a cache rule whose path matches the consent container. The design states two clocks: five minutes for a signed PHI URL, and one hour only for content that contains no patient data.",
+    "followUps": [
+      "What download is still acceptable after revoke? — One using a signed URL that was minted before revoke and expires within about five minutes. A full-day cache hit is not.",
+      "What do you change on the CDN versus the origin? — Purge and ban PHI paths at the CDN. The origin checks consent again before it mints the next short-lived URL.",
+      "Which assets may keep a one-hour edge TTL? — Anonymous education content with no patient identifiers. Consent PDFs and chart exports may not."
+    ]
+  },
+  {
+    "id": "sd-050",
+    "topicId": "system-design",
+    "title": "A GxP freeze collides with a capacity incident",
+    "prompt": "A validated release is frozen for two weeks, and during the freeze the chart API reaches about 70 percent CPU with p99 near 1.2 seconds against a 300 millisecond read SLO. What are you allowed to change?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "gxp",
+      "capacity",
+      "scenario"
+    ],
+    "spokenAnswer": "The freeze forbids unapproved change to a validated system. It does not forbid using capacity that was already inside the validated design. I would scale out within the qualified instance range, shed exports and other work the hazard analysis already treats as deferrable, and turn off only feature flags that were pre-approved. I would not ship a code fix, add an index, or raise a SKU the validation package never mentioned, unless quality signs a deviation. The SLO miss goes into the incident record either way. Quiet heroics during a freeze become the finding.",
+    "explanation": "Clarify: I ask what the validation package says the qualified range is, for example two to eight API instances of a named SKU, which flags were approved, and whether the 1.2 second p99 is on the critical chart read or on an export. I ask how close we are to connection and SQL limits. I want the change-control owner in the conversation before any production edit.\n\nHypotheses:\n- Traffic grew inside what scale-out was supposed to cover, and we are simply sitting at the low end of a qualified range.\n- A deferrable job, an export or a backfill, is consuming the CPU, and shedding it is an operational control already described.\n- The system is past every pre-approved lever, and the only effective fixes are a code change or a schema change that need a deviation.\n\nDiagnostics: Compare current instance count with the qualified range. Break p99 down by route so you do not treat an export as a chart-read failure. Check SQL CPU, pool waits, and deploy history to be sure nobody already slipped a change in. Read the freeze notice for the exact banned actions. Measure whether one more instance, still inside the range, brings chart-read p99 back under 300 milliseconds. Record the numbers you will put in the incident file.\n\nFix: If you are below the qualified maximum, add instances and watch the SLO. If a pre-approved flag disables a noncritical feature that is burning CPU, turn it off and log the flag change. Queue or pause exports. If that is not enough, open a deviation with quality: the risk of staying over the SLO versus the risk of an unvalidated change. Do not add an index or deploy a hotfix because it feels small. After the freeze, the real capacity fix, whether it is an index, a cache, or a SKU change, goes through the normal validation path with evidence.\n\nPrevention: The validated design includes a capacity range and a load-shed order, so the next freeze has levers that are already approved. Game days run at the top of that range. A dashboard shows headroom to the qualified maximum in instances and in SQL workers. The on-call page for a GxP system links the freeze status, so the first instinct is the runbook and not a deploy.",
+    "followUps": [
+      "What can you change without a deviation? — Instance count inside the qualified range, pre-approved flags, and operational controls such as pausing exports that the package already allows.",
+      "What feels small and is still a deviation? — A hotfix, a new index, or a SKU the validation package did not cover. Size is not what makes a change controlled.",
+      "What do you record even if scaling out fixes the p99? — The SLO breach, the lever you used, and the before and after numbers, so the freeze has an evidence trail."
+    ]
+  }
+]

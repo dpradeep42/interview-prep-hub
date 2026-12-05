@@ -1,0 +1,944 @@
+[
+  {
+    "id": "sec-001",
+    "topicId": "security",
+    "title": "OAuth 2.0 roles and who holds the token",
+    "prompt": "Walk through the four OAuth 2.0 roles and say which party issues tokens, which party stores the protected data, and which role your ASP.NET Core API actually plays.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "oauth",
+      "roles",
+      "tokens",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "OAuth 2.0 splits delegated access across four roles so the component that stores data never has to see the user's password. The resource owner is the party who can grant access, usually the signed-in person. The client is the application that wants to call an API, such as our SPA, mobile app, or a partner backend. The authorization server authenticates the resource owner, records consent, and issues tokens. The resource server is the API that holds the protected data and accepts access tokens.\n\nIn our stack the resource server is the ASP.NET Core API. It validates the token and then authorizes the call. It does not collect passwords. The client id identifies the application, and the subject identifies the user. Those are different principals. A confidential client can authenticate itself at the token endpoint, but that still does not make it the resource owner. When I review a design I name these four parties before I pick a grant, because the grant follows from whether a user is present and whether the client can keep a secret.",
+    "explanation": "The role split is the point of delegated authorization. The resource owner controls the protected resource. The client is a third party relative to that resource even when our team wrote both apps. The authorization server is the only component that should see the user's primary credential. The resource server sees an access token, not a password.\n\nThat boundary shows up immediately in ASP.NET Core. A patient API should be a resource server: cookie authentication behind a backend-for-frontend, or `AddJwtBearer`, then authorization policies. It should not trust a caller-supplied user id header. Bugs start when a handler treats the client id (`azp` or `appid`) as if it were the user (`oid` or `sub`).\n\nPublic clients, such as a browser SPA or a mobile app, cannot hold a client secret. Confidential clients, such as a server-side ASP.NET Core app, can. The role names stay the same. What changes is how the client authenticates when it redeems a code or requests a client-credentials token. Service-to-service calls use the same picture, except the client acts for itself and there is no interactive resource owner.\n\nIn a design review I ask four questions. Who is the resource owner? Can the client keep a secret? Which authorization server issues the token, and what audience does it stamp? Which resource server must validate that audience? If one process issues tokens, stores passwords, and serves the SPA, the roles have collapsed and the blast radius is the whole system.",
+    "followUps": [
+      "Which OAuth role is a mobile app? — It is a public client. The person using the phone is the resource owner, and the OS secure store holds tokens rather than a client secret.",
+      "Can one process be both client and resource server? — Yes. A backend-for-frontend is a client of the identity provider and the resource server the browser calls, then it becomes a client again when it calls downstream APIs.",
+      "Who checks the token signature? — The resource server does, using keys published by the authorization server. The client does not get to vouch for the signature on the API's behalf.",
+      "Where does user consent live? — On the authorization server, as a grant from the resource owner to that client for specific scopes. The API enforces the resulting token rather than prompting again."
+    ]
+  },
+  {
+    "id": "sec-002",
+    "topicId": "security",
+    "title": "Authorization code flow with PKCE",
+    "prompt": "Explain the authorization code flow with PKCE for a public client, including the code challenge, the back-channel token exchange, and why a stolen authorization code is not enough.",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "oauth",
+      "pkce",
+      "authorization-code",
+      "spa"
+    ],
+    "spokenAnswer": "For a SPA or a mobile app I use the authorization code flow with PKCE. The client generates a high-entropy code verifier and sends only a hash of it, the code challenge, on the redirect to the authorization server, along with the client id, the exact redirect URI, the scopes, and a random state value. The user authenticates there. The server redirects back with a short-lived authorization code.\n\nThe client then posts that code and the original verifier to the token endpoint. The server hashes the verifier and compares it with the challenge it stored. Only then does it return tokens. The code by itself is not enough for someone who intercepted the redirect, because the verifier never traveled on the front channel when we use the S256 method. I still match the redirect URI exactly, check state so a login cannot be forced into the wrong session, and I treat the code as one-time. A confidential server should send PKCE as well and authenticate with a certificate or secret.",
+    "explanation": "PKCE, defined in RFC 7636, closes authorization-code interception for clients that cannot hold a secret. The verifier is 43 to 128 characters from the unreserved set. With S256 the client sends `code_challenge` set to the base64url encoding of the SHA-256 hash of the verifier, and `code_challenge_method` of S256. I do not use the plain method, because that sends the verifier itself on the front channel.\n\nThe token request is a back-channel POST: grant type `authorization_code`, the code, the same redirect URI, and `code_verifier`. The authorization server recomputes the hash. A code copied from a redirect log fails that check. The access token therefore does not sit in the browser fragment the way it did with the implicit grant.\n\nPKCE is not the only control. `state` is stored by the client and checked on return, which stops an attacker from planting their own authorization code into the victim's session. For OpenID Connect, `nonce` is checked inside the ID token. Redirect URIs are registered exactly, including scheme, host, path, and trailing slash. The code expires in about a minute and cannot be redeemed twice.\n\nIn .NET I let a maintained library run this. A first-party web app uses the OpenID Connect handler or Microsoft Identity Web on a confidential backend-for-frontend. A browser client uses a library that keeps the verifier only for the duration of the login. I do not hand-roll the redirect and the hash unless we also have tests for state, nonce, exact redirect matching, and a rejected verifier.",
+    "followUps": [
+      "Why do you insist on the S256 challenge method? — The plain method puts the verifier on the front channel, so an observer learns it. S256 sends only a hash, and the verifier appears later on the token request.",
+      "Should a server-side confidential client still send PKCE? — Yes. Current OAuth guidance requires PKCE on the code flow. The client secret authenticates the client, and PKCE binds the code to the party that started the login.",
+      "What does the state parameter actually stop? — Login cross-site request forgery. The returned state must match the value this client stored, so a foreign authorization code cannot be glued into the victim's session.",
+      "How long should an authorization code live? — On the order of a minute, and it must be single use. A long-lived code is a bearer credential sitting in browser history and proxy logs."
+    ]
+  },
+  {
+    "id": "sec-003",
+    "topicId": "security",
+    "title": "Why the implicit grant was retired",
+    "prompt": "An older single-page app still asks the identity provider for tokens with the implicit grant. Why was that grant retired, and what do you migrate the app to without weakening sign-in?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "oauth",
+      "implicit-grant",
+      "pkce",
+      "spa"
+    ],
+    "spokenAnswer": "The implicit grant was a browser workaround from before public clients could reliably call a token endpoint. The authorization server redirected back with the access token, and sometimes an ID token, in the URL fragment. That put a bearer credential where browser history, front-end error reports, and any script on the page could see it. There is no client authentication and no place to do PKCE, and refresh tokens were discouraged because the browser would be holding a long-lived secret.\n\nThe OAuth security best current practice tells you not to use that grant, and OAuth 2.1 removes it along with the resource owner password grant. The replacement is the authorization code flow with PKCE. The redirect carries a one-time code, not the access token, and the token endpoint returns tokens only to the party that presents the code verifier. If I inherit an implicit SPA, I change the app registration, stop reading tokens from the fragment, and shorten access-token lifetime. Hiding an implicit token in session storage does not repair the grant.",
+    "explanation": "Implicit response types such as `token` and `id_token token` return credentials on the front channel. The fragment was chosen so the redirect host would not receive the token as a query string. That is a weak safety property. The fragment still lands in history, in analytics that read the URL, and in the JavaScript environment of the page. There is no token-endpoint authentication, so the authorization server cannot later prove which client is redeeming anything. It already handed the token to whoever received the redirect.\n\nThe code flow with PKCE inverts the design. The front channel carries a code. The back channel returns the access token, bound to a verifier the interceptor does not have. Refresh tokens become reasonable if they are rotated and stored carefully. The old silent-renewal iframe, which requested a new implicit token with the user still signed in, depends on third-party cookies that browsers keep restricting.\n\nMigration is configuration plus a library change. Register exact redirect URIs, enable the authorization code grant, require PKCE, and disable implicit response types so the old client cannot keep using them. Any secret that was embedded in JavaScript was already public and should be thrown away, not moved. Update the SPA to an OpenID Connect library that implements PKCE. Test that tokens no longer appear in the redirect URL. If the SPA is first-party, I prefer to finish the job by moving the exchange into a backend-for-frontend so the browser holds a session cookie instead of an access token.\n\nThe password grant is the other retirement. It trained applications to collect the user's password, which breaks multi-factor authentication, federation, and phishing-resistant sign-in. A background job is client credentials, not a stored user password.",
+    "followUps": [
+      "Where did an implicit token leak in practice? — From the redirect fragment, so it could land in history, in front-end error reports, and in any script that could read the page URL.",
+      "What replaces silent renewal in a hidden frame? — A refresh token that rotates on use, held by a backend-for-frontend or by the platform secure store. Hidden-frame renewal depended on third-party cookies.",
+      "Is a hybrid response any better if it still returns a token? — No, if a token still arrives on the front channel. I want only a code in the redirect, then tokens from the token endpoint.",
+      "May one legacy client keep the implicit grant? — Only as a dated exception with a removal owner. New clients must not use it, and the registration should turn the response type off once that client is gone."
+    ]
+  },
+  {
+    "id": "sec-004",
+    "topicId": "security",
+    "title": "Client credentials for service calls",
+    "prompt": "When should two backend services use the client credentials grant, whose identity is inside that token, and why is the same grant the wrong choice for a request a human just started?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "oauth",
+      "client-credentials",
+      "service-to-service",
+      "entra-id"
+    ],
+    "spokenAnswer": "Client credentials is the machine-to-machine grant. A confidential client authenticates as itself at the token endpoint, preferably with a certificate, a federated credential, or a managed identity, and asks for a token whose audience is the downstream API. There is no user. In Entra ID this grant typically does not issue a refresh token. The worker caches the access token in memory and requests a new one shortly before expiry.\n\nThe subject of that token is the application. Authorization is an app role or an application permission, not a delegated scope. I use it for jobs, queue consumers, and system syncs. I do not use it for a request that started with a person clicking a button. Doing that throws away the user identity and runs the call with the application's privilege, which is how a service becomes a confused deputy. If the downstream API must know which user acted, I want a delegated token, usually on-behalf-of. I also do not accept a user id in a header as a substitute for that token.",
+    "explanation": "The token request is a back-channel call: grant type `client_credentials`, client authentication, and a scope that names the API. Nobody is at a browser, so an administrator consented ahead of time by granting an application permission. That is why this grant is a poor fit for least privilege on one user's chart. The access token carries application roles rather than delegated scopes, and there is no user object id to filter by.\n\nIn .NET I use a confidential-client credential from `Azure.Identity` or Microsoft identity libraries, cache the result, and refresh a couple of minutes before expiry. I do not request a token on every HTTP call, and I do not log the client assertion. A certificate or federated credential beats a shared secret, because a secret in an app setting gets copied into pipelines and tickets. Managed identity is the Azure-native form of the same idea: the platform authenticates the workload and configuration holds no password.\n\nThe API must check the app role, not merely that some token from our tenant verified. Each worker gets its own registration or its own role so we can revoke one caller without revoking the others. Losing a single access token is bounded by expiry. Losing the client credential is not, so rotation of that credential matters more than a clever JWT denylist.\n\nThe review comment I leave most often is on a user-facing controller that calls downstream with the API's own client-credentials identity and forwards the user id in a header the downstream service trusts. The downstream service then skips its own check. Fix it by sending a token that represents the user, or by having the downstream service resolve the user itself and ignore caller-supplied identity headers.",
+    "followUps": [
+      "Does Entra ID issue a refresh token for client credentials? — Not in the usual setup. The daemon caches the access token and requests a new one with its own credential before expiry.",
+      "Which claims name the calling application? — The application id, often `azp` or `appid`, plus `roles` for the application permissions that were granted. There is no user scope claim.",
+      "Why is a shared client secret the weak option? — It is a long-lived password that shows up in config, pipelines, and crash dumps. A certificate or managed identity can be scoped to the workload and rotated.",
+      "How do you keep least privilege on daemon calls? — Give each job its own app role, grant only that role, and reject a token that does not carry it even when the signature is valid."
+    ]
+  },
+  {
+    "id": "sec-005",
+    "topicId": "security",
+    "title": "What OpenID Connect adds to OAuth",
+    "prompt": "A teammate says OAuth already signs the user in. What does OpenID Connect add, and which discovery document, token, and claims do you check so the login is actually authentication?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "oidc",
+      "oauth",
+      "authentication",
+      "id-token"
+    ],
+    "spokenAnswer": "OAuth 2.0 is delegated authorization. It answers whether a client may call an API, not who the human is. OpenID Connect is the identity layer on top. When the client requests the `openid` scope, the authorization server also behaves as an OpenID provider and returns an ID token. That token is a signed JWT about the authentication event. Its audience is our client id, and it carries the issuer, the subject, the expiry, and the nonce we sent.\n\nI rely on discovery. The provider publishes a well-known configuration document with the authorization endpoint, the token endpoint, the JWKS URI, and the issuer string I must match exactly. Profile claims and the UserInfo endpoint are optional. Email is a contact claim, not a primary key. A valid access token is not, by itself, proof that this browser just completed a login. Authentication is the ID token plus issuer, audience, lifetime, signature, and nonce checks.",
+    "explanation": "The practical bug is reading a display name out of an access token and calling that sign-in. Access tokens are for resource servers. Their audience is the API, and their shape is not a contract the client is supposed to depend on. OpenID Connect gives the client a separate artifact, the ID token, whose audience is the client id. If the audience is some other application, this client rejects the token. That stops an ID token minted for a different app from being replayed into our login.\n\nThe nonce does for the authentication response what state does for the redirect. We generate it, store it against the login attempt, send it on the authorization request, and require the same value inside the ID token. I also look at `auth_time` when a step-up action requires a fresh authentication rather than a silent reuse of this morning's session.\n\nDiscovery keeps signing keys out of the repository. The middleware loads metadata, follows the JWKS URI, and caches keys. The issuer in the token must match the issuer in that document, including a trailing slash and the v2.0 path on Entra ID. UserInfo is a second channel for claims we do not want to stuff into the ID token. It requires an access token, and it is not a substitute for validating the ID token first.\n\nIn ASP.NET Core the OpenID Connect handler is the client of that protocol. It runs the code flow, validates the ID token, and signs a cookie. `AddJwtBearer` on an API is a different feature. It does not turn the API into an OpenID provider. I keep those words distinct in reviews so we do not claim to have added OpenID Connect by accepting a JWT we also wrote.",
+    "followUps": [
+      "Which scope makes the response an OpenID Connect login? — The `openid` scope. Without it you should not expect an ID token, and you do not have an authentication response to validate.",
+      "Why is email a bad primary key for the user? — It changes, it can be reassigned, and it is not unique across identity providers. Key the user by issuer plus subject, or by the Entra object id.",
+      "What does the nonce prevent during login? — Replay of an ID token into a login this browser did not start. The token must carry the nonce stored for this attempt.",
+      "Do we have to call the UserInfo endpoint? — No. It fetches extra profile claims. Authentication already succeeded when the ID token validated."
+    ]
+  },
+  {
+    "id": "sec-006",
+    "topicId": "security",
+    "title": "ID token versus access token",
+    "prompt": "Your API currently accepts the ID token as a bearer credential. Why is that the wrong token for an API, and how should the client, the resource server, and the two audiences differ?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "oidc",
+      "access-token",
+      "id-token",
+      "api"
+    ],
+    "spokenAnswer": "The ID token is for the client. It proves this user authenticated, and its audience is our client id. The access token is for the API. Its audience is the API's application ID URI, and it carries the scopes or roles that API is supposed to enforce. I do not send the ID token to the API and call it authorization. The API would be accepting a token minted for a different audience, which trains the next person to turn audience validation off.\n\nThe client should treat the access token as opaque. It should not decode it to make an authorization decision, and it should not use it as the user profile when an ID token exists. The API validates signature, issuer, audience, and lifetime, then checks scope or role. If the API needs the user's name, we add an optional claim to the access token or we look the subject up. I do not widen the ID token's audience so both sides accept the same JWT. One token, one audience, one job.",
+    "explanation": "Audience restriction is what makes token replay across applications fail. An ID token whose audience is the SPA client id fails a correct API configuration, because the API's valid audiences do not include that client id. Setting `ValidateAudience` to false so that the ID token \"works\" removes the control for every token, not just this one. The fix is to request an access token for the API scope and send that token on the API call.\n\nThe contents differ on purpose. The ID token holds authentication claims such as nonce, authentication time, and profile claims the client asked for. Those claims are not an authorization decision. The access token holds authorization data for one resource server: delegated scopes or application roles, and an audience that names that server. In Entra ID, a delegated call puts scopes in `scp`. An application-only call puts app roles in `roles`. An API that only checks that the JWT parsed will treat both shapes as logged in.\n\nA second trap is the browser making policy decisions by decoding the access token. Access tokens can be opaque, and their claim set can change without a client release. The client may hide a button as a convenience. The API enforces. When a claim exists only on the ID token today, I add it as an optional claim on the access token or resolve it server-side. I do not tell the SPA to forward the ID token.\n\nTests should present a structurally valid ID token to the API and expect 401, then present an access token with the right audience and the wrong scope and expect 403. That locks the distinction in a place a later helper method cannot quietly undo.",
+    "followUps": [
+      "What is the audience of an ID token? — The client application id. If the audience is not this client, we are not the intended recipient and we reject the token.",
+      "What is the audience of an access token? — The resource server, usually the API application ID URI. Each API validates its own audience and ignores tokens minted for a neighbor.",
+      "Where do delegated scopes appear? — On the access token, commonly in the `scp` claim. Their presence is still not a reason for the browser to be the security decision point.",
+      "Can one JWT do both jobs if we add both audiences? — That collapses the boundary. A login proof should not also be a bearer credential for the API. Keep a separate audience on each token."
+    ]
+  },
+  {
+    "id": "sec-007",
+    "topicId": "security",
+    "title": "Refresh token rotation and reuse",
+    "prompt": "Describe refresh token rotation, how you detect that a refresh token was copied and replayed, and where a first-party web application should store the refresh token.",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "oauth",
+      "refresh-token",
+      "rotation",
+      "session"
+    ],
+    "spokenAnswer": "A refresh token lets the client get a new access token without sending the user through the login page again, so it is a long-lived credential and I treat it that way. Rotation means every successful refresh returns a new refresh token and the previous one is dead immediately. I keep a family identifier server-side. If anyone presents a refresh token that was already used, that is reuse. The legitimate client and a thief cannot both keep refreshing forever. I revoke the whole family, not only the token that was replayed, and I force a fresh sign-in.\n\nDetection works only if something remembers the chain. A stateless refresh token that is never checked against a store cannot see reuse. For a first-party web app I do not put the refresh token in local storage or in a cookie JavaScript can read. The backend-for-frontend keeps it server-side, bound to an HttpOnly session cookie. I also set an absolute lifetime, not only a sliding one, so a stolen family cannot roll forward forever. Sender-constrained tokens, such as DPoP or mutual TLS, are the stronger option when the client can hold a key.",
+    "explanation": "Rotation is a detection control. Without it, a copied refresh token works until it expires and the real user sees nothing wrong. With it, the first refresh after the copy creates two parties who hold different current tokens. The second presentation of an already-used token is the signal. Revoking only that presented token leaves the thief holding the newer one. The family has to die, and the event should page someone if it is not an explained false positive.\n\nStorage follows the same threat. A refresh token in local storage is one cross-site scripting bug away from a durable takeover, which is worse than stealing a five-minute access token. HttpOnly, Secure, and an explicit SameSite attribute keep script from reading it. The backend-for-frontend pattern puts the browser on a session cookie and keeps the refresh token in an encrypted store keyed by that session. If we scale out, the store is shared. I do not pin users to a node just to keep refresh state in memory.\n\nThere are two clocks. An idle timeout handles an abandoned browser. An absolute timeout bounds a thief who keeps the session active. Reuse detection also has to tolerate two tabs refreshing at once. A small grace window, or a single-flight lock per session, stops a legitimate double refresh from burning the family and creating a support incident that pressures someone to turn rotation off.\n\nPublic clients still rotate. They just cannot hide a client secret. The refresh token is bound to that client id and, where the platform allows it, to a proof-of-possession key. I do not replace this design with a long-lived API key because refresh handling felt inconvenient.",
+    "followUps": [
+      "Why revoke the entire refresh family after reuse? — The thief may already hold the newest token. Revoking only the replayed one leaves the stolen chain alive.",
+      "Which legitimate case looks like theft? — Two tabs refreshing at the same moment. A short grace window or a lock per session stops a real user from being signed out.",
+      "Where must the refresh token not be stored? — Local storage, session storage, or any cookie that JavaScript can read. Those are reachable from script running in the page.",
+      "What is the absolute lifetime for? — It bounds damage when reuse detection fails or the store is wrong. A sliding expiry alone can roll forward indefinitely."
+    ]
+  },
+  {
+    "id": "sec-008",
+    "topicId": "security",
+    "title": "JWT header, payload, and signature",
+    "prompt": "Break a JSON Web Token into its three segments and explain what each segment is allowed to tell you before the signature check succeeds, including which algorithms you would refuse.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "jwt",
+      "tokens",
+      "cryptography",
+      "api"
+    ],
+    "spokenAnswer": "A signed JWT is three base64url segments separated by dots: header, payload, and signature. The header names the type and the algorithm, and it usually carries a key id that says which published key should verify the signature. The payload is a set of claims: issuer, subject, audience, expiry, and whatever else the issuer added. The signature covers the exact header and payload bytes.\n\nI do not trust either JSON object until the signature verifies with a key I got from the issuer, not from the token. Base64url is encoding, not encryption, so anyone who holds the token can read the claims. That is acceptable for an identifier and a scope, and it is why secrets do not belong there. I allow only algorithms we configured, typically RS256 when we validate with a JWKS. I reject `none`. I do not let the token talk me into an algorithm we did not choose, and I do not treat the key id as a file path or a URL.",
+    "explanation": "The compact form is the base64url header, a dot, the base64url payload, a dot, and the base64url signature. The signed input is those first two segments with the dot between them, using the original bytes. A library that parses the JSON and signs a re-serialized object can disagree on whitespace and property order. I use the ASP.NET Core JWT bearer handler or `System.IdentityModel.Tokens.Jwt`, and I configure the allowed algorithms explicitly.\n\nThe header is a hint, not a command. If the library lets the token pick the algorithm, a token can say `none` and skip the signature, or it can select a symmetric algorithm while the server only meant to use an asymmetric public key. The prevention is a server-side allowlist and a key that came from configuration or from the issuer's JWKS. The key id is a lookup into that set after the set is fetched from a trusted HTTPS URI. An unknown key id is a 401, then one refresh of the JWKS in case of rotation, then a 401 again if the key is still unknown.\n\nI rely on registered claims with defined comparison rules: issuer, audience, expiry, not-before, and subject. Custom claims are application data and need the same discipline. I do not branch on payload contents before the signature check, including a log line that throws or authorizes. After validation I still avoid logging the token string. Decoding the middle segment in a debugger is fine. Decoding it and then trusting `role` is not.\n\nSigned JWT and encrypted JWT are different objects. Most access tokens we see are signed, not encrypted. If I need confidentiality I do not pretend the signature provides it.",
+    "followUps": [
+      "Is the JWT payload encrypted? — Not in a normal signed token. Anyone can base64url-decode the middle segment. Encryption is a different construction and is not what most access tokens are.",
+      "Why do you reject the none algorithm? — It tells a careless verifier to skip the signature. The server must allowlist algorithms and ignore a header that asks for something else.",
+      "How do you choose the verification key? — Fetch the issuer JWKS over HTTPS, cache it, and select an entry by key id. The key id is never a file path or a URL we will request.",
+      "What bytes are actually signed? — The original header segment, a dot, and the original payload segment. Re-serializing the JSON can change the bytes and break verification."
+    ]
+  },
+  {
+    "id": "sec-009",
+    "topicId": "security",
+    "title": "Validate a JWT with issuer keys",
+    "prompt": "Sketch the ASP.NET Core JWT bearer validation that checks issuer, audience, lifetime, and signature using the authorization server's published keys, and name the switches you refuse to turn off.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "jwt",
+      "jwks",
+      "aspnet-core",
+      "validation"
+    ],
+    "spokenAnswer": "I point the JWT bearer handler at the authorization server so it loads OpenID Connect metadata and the JWKS, and I let it cache those keys. Four checks stay on. The issuer must equal the issuer from that metadata. The audience must equal our API application ID URI. The lifetime must be valid inside a small clock skew. The signature must verify with a key from that JWKS using an algorithm I pinned, usually RS256.\n\nI do not accept a signing key embedded in the token, and I do not turn audience or signature validation off to unblock a client. In the sketch, `Authority` is what causes the JWKS fetch. The token validation parameters turn each check on so a later edit cannot quietly disable one. `MapInboundClaims` set to false keeps the short claim names, so policies look for `roles` and `oid` rather than the long schema URIs. On failure I return 401 and log the exception type, not the token.",
+    "explanation": "Approach: Configure `AddJwtBearer` so signing keys come from the authorization server JWKS, then require issuer, audience, lifetime, and signature checks with an algorithm allowlist. The snippet is the shape I want for an API that trusts one Entra tenant and one audience. The authority URL has to be the same issuer the token carries, including the v2.0 path when we issue v2 tokens. Valid audiences contain the API identifier, never the SPA client id.\n\nThe handler downloads the OpenID configuration, reads the JWKS URI, and should refresh keys when it sees an unknown key id. That is the right response to signing-key rotation. I still pin `ValidAlgorithms` so a refreshed key set cannot move us onto an algorithm nobody reviewed. I leave `RequireHttpsMetadata` on so we never load signing keys over cleartext. I do not install a signature validator delegate that accepts a token without checking it. I have seen that used as a debug switch and left in place.\n\nClock skew of one minute assumes NTP. The five-minute default extends every token and I tighten it once clocks are healthy. I log authentication failures with the exception type from the library and I never log the Authorization header.\n\nTests sit next to this configuration. A fixture signs a token with a test JWKS and expects success only when issuer, audience, and expiry are right. Cases that must fail: wrong audience, expired token, algorithm `none`, and a signature from a different key. A test that needs audience validation disabled is documenting a defect, not a feature. The directory id in the authority is configuration, not a secret, and it still does not belong in a screenshot of a live token.",
+    "codeLanguage": "csharp",
+    "code": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(options =>\n    {\n        options.Authority = $\"https://login.microsoftonline.com/{tenantId}/v2.0\";\n        options.Audience = \"api://clinical-api\";\n        options.RequireHttpsMetadata = true;\n        options.MapInboundClaims = false;\n        options.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidateIssuer = true,\n            ValidIssuers = new[]\n            {\n                $\"https://login.microsoftonline.com/{tenantId}/v2.0\"\n            },\n            ValidateAudience = true,\n            ValidAudiences = new[] { \"api://clinical-api\" },\n            ValidateLifetime = true,\n            ValidateIssuerSigningKey = true,\n            ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 },\n            ClockSkew = TimeSpan.FromMinutes(1),\n            NameClaimType = \"oid\",\n            RoleClaimType = \"roles\"\n        };\n    });",
+    "followUps": [
+      "Where do the signing keys come from in this sketch? — From the JWKS URI advertised by the OpenID metadata at `Authority`. They are not taken from the token header.",
+      "Why pin RS256 instead of trusting the header? — So the token cannot select `none` or switch algorithms. The server decides what it will accept.",
+      "What do you log when validation fails? — The exception type and the library message. Not the bearer token and not the Authorization header.",
+      "How does key rotation work with a cached JWKS? — Refresh the document when the key id is unknown, then reject the token if that key is still absent."
+    ]
+  },
+  {
+    "id": "sec-010",
+    "topicId": "security",
+    "title": "Clock skew when validating exp",
+    "prompt": "Tokens that validate on your laptop fail in production with lifetime errors, while other tokens are still accepted a few minutes after exp. How do you set clock skew, and what do you check before widening it?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "jwt",
+      "clock-skew",
+      "validation",
+      "operations"
+    ],
+    "spokenAnswer": "Clock skew is the tolerance the validator adds around expiry and not-before because the issuer's clock and the API's clock are not the same instant. The ASP.NET Core token handler defaults that window to five minutes, so a token can be used after it expired and a token that is not valid yet can still pass. That default is compatibility, not a security target. Once NTP is healthy I set `ClockSkew` to one minute or less.\n\nIf I see random lifetime failures I do not widen the window to make the alerts stop. I compare the API host's UTC time with the issuer. I check the node, the container host, and whether a paused VM drifted. I log issued-at, not-before, and expiry from the failed validation next to the server's UTC now, without logging the token. If the drift is seconds, a one-minute skew covers it. If the drift is minutes, the machine is wrong and a bigger skew would hide an operations bug. I also confirm lifetime validation is still on. Someone setting `ValidateLifetime` to false while debugging is a much larger hole than skew.",
+    "explanation": "Expiry and not-before are numeric dates. The validator accepts the token when the current time, plus or minus the skew, falls inside that window. Widening skew is a silent lifetime extension for every token that API accepts. A five-minute access token with five minutes of skew is usable for much longer than the issuer intended. A sixty-minute skew is not a repair for NTP.\n\nThe symptom \"works on a laptop, fails in the cluster\" is often one node whose clock is ahead or behind. Users then see intermittent 401s depending on which instance the load balancer picks. I compare platform clock health across the nodes with the identity provider's time, not with a developer workstation. If several nodes disagree with each other, the fix is time sync. Sticky sessions would only hide which node is wrong.\n\nI set the value explicitly so review can see it:\n\n`ClockSkew = TimeSpan.FromMinutes(1)`\n\nI alert on lifetime failures grouped by instance. A spike on one instance is a clock. A spike on every instance after a release is a bad issuer, a wrong authority URL, or a test token checked in with a frozen expiry. Automated tests should use a fixed clock. Sleeping until a token expires is slow and flaky. I place \"now\" one second past the allowed skew and expect rejection, and I place it inside the skew and document that acceptance. If security wants zero skew, we measure drift first. Random login failures are how a zero-skew change gets reverted on a Friday.",
+    "followUps": [
+      "What does the framework use if you never set skew? — Five minutes on `TokenValidationParameters.ClockSkew`. I override it so the number is a decision we made.",
+      "Which claims does skew relax? — Lifetime claims, expiry and not-before. It does not relax issuer, audience, or signature checks.",
+      "Why not set skew to zero on day one? — A few seconds of real drift produces random 401s. Measure the hosts, then pick a small window.",
+      "Which alert separates a bad clock from a bad release? — Lifetime failures grouped by instance. One node points at NTP. Every node after a deploy points at token configuration."
+    ]
+  },
+  {
+    "id": "sec-011",
+    "topicId": "security",
+    "title": "What never belongs inside a JWT",
+    "prompt": "A product owner wants the patient's diagnosis and the database connection string carried in the access token so the API can stay stateless. What do you refuse to put in a JWT, and where does that data live instead?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "jwt",
+      "phi",
+      "secrets",
+      "data-minimization"
+    ],
+    "spokenAnswer": "I refuse secrets and I refuse clinical detail. A signed JWT is base64url, so every proxy, browser extension, log line, and support screenshot that sees the token can read the claims. A connection string in a claim is a credential copied into every client that called us. A diagnosis, a national identifier, or a free-text note is protected health information sitting in a place we do not control. The token should carry identifiers and coarse authorization: subject, tenant, audience, expiry, and a scope or role.\n\nThe API loads the chart from the database after it authorizes that subject for that record. Stateless means we can validate the token without a session lookup. It does not mean we put the row in the token. Patient data stays in the system of record, where we can audit the read and delete it when policy says so. Encryption of the JWT is not the escape hatch I use so a SPA can hold a diagnosis. Logout would not erase copies that were already logged.",
+    "explanation": "The confidentiality mistake is treating a signature as if it were encryption. A signed JWT shows who wrote the claims. It does not hide them. Anyone can decode the middle segment. Access tokens travel in the Authorization header, in traces when header logging is on, and in browser memory. They must never be placed on a query string, because logs and Referer headers keep those. Protected health information in that channel violates minimization. A connection string, an API key, or a refresh token nested inside another token is a secret we can no longer rotate cleanly, because every issued JWT is a copy.\n\nIn review I allow stable identifiers, tenant, client application id, scope, role, expiry, and a coarse entitlement. I do not allow passwords, client secrets, connection strings, recovery codes, diagnoses, medications, addresses, or document bodies. A display name is a conversation, not a default: if support tooling stores raw tokens, the display name is now in the support tooling.\n\nThe alternative is a small token and a lookup. The API validates the JWT, then reads facts that must not go stale, such as whether this clinician is still assigned to this patient. A role baked into a one-hour token survives a demotion. A lookup sees the demotion. If the lookup is too slow, cache it inside the API with a short TTL keyed by subject and tenant, and invalidate it on the write path. Do not cache it inside the client's token.\n\nIf a partner cannot call us back, we still do not embed the chart. We pass a document id and let them fetch through an authorized API. A token encrypted so only one resource server can read it is a narrow tool. It is not how a browser should hold medical data.",
+    "followUps": [
+      "Why is a valid signature not enough to keep claims private? — A signature shows who wrote the claims. The middle segment is still readable text. Hiding data requires encryption and a store allowed to hold it.",
+      "What is reasonable to put in the access token? — Stable ids, tenant, scope, role, and expiry. Enough to authenticate and to start an authorization check, not the medical record.",
+      "Where should the diagnosis be read from? — From the clinical store, after an object-level authorization check, with an audit record of that read.",
+      "What happens to a role claim after someone is demoted? — It stays stale until the token expires. Anything that must change immediately is looked up or kept behind a very short lifetime."
+    ]
+  },
+  {
+    "id": "sec-012",
+    "topicId": "security",
+    "title": "Revoking a JWT before it expires",
+    "prompt": "A clinician is terminated at 2pm and their access token remains valid until 3pm. What are the practical revocation options, and which combination would you actually operate for a regulated API?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "jwt",
+      "revocation",
+      "session",
+      "entra-id"
+    ],
+    "spokenAnswer": "A self-contained JWT stays valid until expiry because the API can check the signature without calling anyone. Logout does not reach a token that already left the building. My default for a regulated API is a short access-token lifetime, about five to fifteen minutes, plus refresh-token rotation that we revoke at the identity provider the moment the account is disabled. The leftover window is the access token already issued. For high-risk operations I close that window with a live check: a session version, a disabled flag, or Entra continuous access evaluation.\n\nA denylist of token ids works only if every API checks it and the failure mode is deliberate. I would rather fail closed on prescribing, export, and break-glass than build a denylist and skip it when Redis is slow. Opaque reference tokens that the API introspects revoke immediately and cost a round trip. I use those when policy says the window must be zero. I do not mix the models by accident and then assume one global logout hit every service.",
+    "explanation": "Revocation is structural. Signature validation does not consult a session store, so disablement, password change, and logout are invisible until expiry. Choosing the design during an HR incident means arguing about Redis while an account is still live. I want the decision in the threat model, with a test that locks it.\n\nI stack controls by how fast they must act. Refresh tokens and identity-provider sessions are revocable now, so a disabled user cannot mint a replacement access token. Access tokens are short so the residual window is small. Continuous access evaluation can push a revocation that a compliant API honors before expiry. That is the platform version of a denylist, and I prefer it over a custom one when we are already on Entra. For routes that move data out of the system, the handler compares a version claim with a counter on the user row, or it reads an enabled flag. One indexed read is easy to test.\n\nFailure mode matters more than the data structure. If the denylist times out and the filter swallows the error, the control disappears during the incident. Privileged routes fail closed. Caching \"this user is disabled\" for a minute reintroduces a window, so I do not cache the disabled answer on those routes.\n\nReference tokens plus introspection make the authorization server the source of truth. The cost is availability: if introspection is down, the APIs are down, unless we cache responses and accept staleness. That is a product decision I write down. Tests I want before go-live: disable a user, assert the refresh grant fails, assert a sensitive POST fails even with an unexpired access token, and assert ordinary reads behave only inside the documented window.",
+    "followUps": [
+      "Why does signing the user out of the SPA not kill API access? — Sign-out can kill the cookie and the refresh token. An access token already copied elsewhere still verifies until expiry unless a denylist or a user flag is checked.",
+      "When would you choose token introspection? — When policy requires immediate revocation on every call and you accept a hard dependency on the authorization server being up.",
+      "How should a revocation store fail when it is unreachable? — Closed on privileged routes. A denylist that fails open is a bypass during the outage you are trying to survive.",
+      "What does continuous access evaluation change operationally? — Entra can signal revocation before expiry, and a compliant API rejects the token without waiting. It is still an explicit check."
+    ]
+  },
+  {
+    "id": "sec-013",
+    "topicId": "security",
+    "title": "Cookies, bearer tokens, and a BFF",
+    "prompt": "For a first-party single-page app, compare a bearer token in the browser with a cookie session behind a backend-for-frontend. Which design do you recommend, and what new problem does the cookie bring back?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "bff",
+      "cookies",
+      "bearer-token",
+      "spa"
+    ],
+    "spokenAnswer": "For a first-party SPA I do not hand the browser a bearer token if I can avoid it. The browser talks only to a backend-for-frontend on our site. That backend runs the authorization code flow with PKCE, keeps the access token and the refresh token on the server, and gives the browser an HttpOnly, Secure, SameSite session cookie. Calls from the SPA go to that backend same-origin. The cookie rides along, and the backend attaches the access token when it calls the real API.\n\nA bearer token in local storage is readable by any script on the page, so one cross-site scripting bug becomes a session that can be replayed from another machine. A cookie is not magic either. Script can still make same-origin calls with it. The difference is that the attacker cannot lift the refresh token out and use it elsewhere when the cookie is HttpOnly. Cookies bring cross-site request forgery back, so the backend also needs SameSite and an antiforgery check on unsafe methods. Mobile apps and third-party clients still use bearer tokens, stored in the platform keystore, with PKCE.",
+    "explanation": "The threat we are buying down is token exfiltration. A refresh token in local storage survives after the XSS payload is gone. An HttpOnly cookie does not give script the secret to copy. The session ticket itself should be encrypted and signed by the ASP.NET Core data-protection stack, not be a JWT the page can decode. If that ticket grows large, keep server-side session state and put only a session id in the cookie.\n\nThe new problem is that browsers attach cookies automatically. Another site can submit a form to our origin if SameSite and antiforgery are wrong. The backend-for-frontend therefore sets SameSite explicitly, refuses cross-site cookies unless there is a documented reason, and validates an antiforgery token on POST, PUT, PATCH, and DELETE. A custom header plus a CORS allowlist is defense in depth, not a replacement, when cookies are the credential.\n\nI implement this as an ASP.NET Core host that signs in with the OpenID Connect handler and the cookie handler, or with a focused BFF library. Downstream APIs still validate their own audiences. The BFF is not a header the APIs trust blindly. If the SPA and the API are on different registrable domains, they are not same-site, and the cookie design has to be redrawn rather than papered over with `SameSite=None` and a token in the page.\n\nBearer tokens remain correct for a mobile app and for a partner. The mistake is using that public-client pattern for our own web UI because it matched a tutorial. CORS-plus-bearer for a first-party SPA puts the credential where script can read it and then relies on CORS, which non-browser clients ignore.",
+    "followUps": [
+      "What does the browser hold in the BFF design? — An HttpOnly Secure session cookie. The access token and the refresh token stay on the server.",
+      "Which attack does the cookie design reintroduce? — Cross-site request forgery, because the browser will attach the cookie. SameSite and antiforgery tokens are part of the design, not a follow-up project.",
+      "Does HttpOnly stop cross-site scripting? — No. It stops script from reading the cookie. Script can still call our origin as the user, which is why encoding and Content-Security-Policy stay mandatory.",
+      "When do you still choose a bearer token? — For mobile apps and for third-party clients, with PKCE and platform secure storage. Not as the default for our own single-page app."
+    ]
+  },
+  {
+    "id": "sec-014",
+    "topicId": "security",
+    "title": "Cookie authentication options in ASP.NET",
+    "prompt": "Show the cookie authentication options you would set for a first-party backend-for-frontend, including cookie flags, lifetime, and how an API should respond when the user is not signed in.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "cookies",
+      "aspnet-core",
+      "bff",
+      "session"
+    ],
+    "spokenAnswer": "I set the cookie handler as the application scheme and I set the flags myself rather than hoping defaults survive a framework upgrade. The cookie name uses the `__Host-` prefix, which forces Secure, path `/`, and no Domain attribute, so a subdomain cannot widen it. HttpOnly stays on. SameSite is Lax unless we have a proven cross-site navigation that needs Strict's tradeoff explained. The ticket is encrypted by data protection, so the browser cannot read the claims.\n\nSliding expiration renews an active session, and I still enforce an absolute cap from the ticket's issue time so a browser that never idles is not signed in forever. When a fetch call has no session, I return 401. I do not let the handler redirect an API request to an HTML login page, because the SPA will follow the redirect and treat the HTML as a successful call or a confusing failure. Login itself is a real navigation to the OpenID Connect challenge.",
+    "explanation": "Approach: Configure cookie authentication as an encrypted server-side session for the browser, with an explicit name, flags, sliding lifetime, and an absolute cap. Return 401 from API-style requests instead of a login redirect. The `__Host-` prefix is a browser rule: if Path is not `/`, or if Domain is set, the browser drops the cookie. I therefore set path and never set domain.\n\n`ExpireTimeSpan` with `SlidingExpiration` renews the cookie once the user is past the halfway point. That is what we want during a clinic day, and it is also how a stolen cookie lives as long as the thief keeps calling us. `OnValidatePrincipal` reads `IssuedUtc` and rejects the principal after the absolute cap. Rejecting the principal clears the session. I pair that with refresh-token revocation on sign-out so the BFF cannot silently mint a new access token.\n\n`OnRedirectToLogin` matters the moment the same host serves both the SPA and JSON endpoints. A 302 to `/login` breaks `fetch` callers and can hide a 401 from telemetry. I return 401 for requests that ask for JSON or that target `/api`. A top-level browser navigation can still be redirected by the OpenID Connect handler when the user clicks Sign in.\n\nThe cookie is not the access token. The OpenID Connect handler stores tokens in the authentication properties, which data protection encrypts into this cookie, or we move those tokens to a server-side store if the cookie would get large. All instances must share the data-protection key ring or the cookie will validate on one node and fail on another. Secure policy Always means we do not emit the cookie on an accidental HTTP listener.",
+    "codeLanguage": "csharp",
+    "code": "builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)\n    .AddCookie(options =>\n    {\n        options.Cookie.Name = \"__Host-bff\";\n        options.Cookie.Path = \"/\";\n        options.Cookie.HttpOnly = true;\n        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;\n        options.Cookie.SameSite = SameSiteMode.Lax;\n        options.ExpireTimeSpan = TimeSpan.FromHours(8);\n        options.SlidingExpiration = true;\n        options.Events.OnRedirectToLogin = context =>\n        {\n            context.Response.StatusCode = StatusCodes.Status401Unauthorized;\n            return Task.CompletedTask;\n        };\n        options.Events.OnValidatePrincipal = context =>\n        {\n            var issued = context.Properties.IssuedUtc;\n            if (issued is not null &&\n                DateTimeOffset.UtcNow - issued > TimeSpan.FromHours(12))\n            {\n                context.RejectPrincipal();\n            }\n            return Task.CompletedTask;\n        };\n    });",
+    "followUps": [
+      "What does the __Host- cookie prefix require? — The Secure flag, path set to slash, and no Domain attribute. Otherwise the browser refuses to store the cookie.",
+      "Why return 401 instead of redirecting to the login page? — API callers using fetch should see an authentication failure, not an HTML page from a redirect they might treat as success.",
+      "Why is sliding expiration not enough by itself? — An active thief refreshes the cookie forever. An absolute cap from the ticket issue time closes that.",
+      "What breaks if each instance has its own data-protection keys? — A cookie issued on one node fails on another, and users look randomly signed out behind the load balancer."
+    ]
+  },
+  {
+    "id": "sec-015",
+    "topicId": "security",
+    "title": "SameSite and when the cookie is sent",
+    "prompt": "Explain the SameSite cookie attribute, the difference between Strict, Lax, and None, and why two subdomains of the same company are not the isolation boundary people think they are.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "cookies",
+      "samesite",
+      "csrf",
+      "browser"
+    ],
+    "spokenAnswer": "SameSite tells the browser when it may attach a cookie on a request that crosses sites. Strict sends the cookie only for same-site requests, so even a top-level link from another site arrives without it. Lax sends it on those top-level safe navigations, which is why a link into our app still works, but it withholds the cookie on a cross-site POST. None sends the cookie cross-site, and modern browsers allow that only when the cookie is also Secure.\n\nI set the attribute explicitly on the session cookie. Lax blocks the classic cross-site form post, and it is the value I start with. It is not a complete substitute for an antiforgery token. Same-site is the registrable domain, not the origin. `api.contoso.com` and `marketing.contoso.com` are same-site even though they are different origins, so a script or a form on a subdomain we forgot about can still be same-site from the cookie's point of view. I do not treat SameSite as isolation between our own subdomains.",
+    "explanation": "Browsers added SameSite to cut down cross-site request forgery. A cross-site request is one whose site, the registrable domain plus scheme under schemeful rules, differs from the target. Origin is stricter: scheme, host, and port. People mix those words up and then misconfigure the cookie.\n\nLax is the right default for a first-party session because users can still arrive from a bookmark, an email, or another site's link and be signed in for a GET. The state-changing POST from another site does not include the cookie. Strict is stronger and breaks that GET-after-link experience, which some banking apps accept and most clinical apps need to test before they turn it on. None is for a cookie that must be sent in a genuine cross-site context, such as a federated sign-in on another host, and it requires Secure. I do not set None on the application session \"so the SPA on another domain can call us\" without rewriting that design.\n\nSubdomains are the gap. SameSite will happily send the cookie from `evil.contoso.com` to `app.contoso.com` if both are under contoso.com and the cookie Domain was widened, or even without a Domain attribute the request is still same-site. The `__Host-` prefix, which forbids a Domain attribute, keeps the cookie host-only, but the request from a sibling subdomain is still a same-site request for Lax and Strict purposes. Defense between subdomains is a separate origin problem: do not run untrusted content on a sibling subdomain, and still use antiforgery.\n\nOlder browsers treated missing SameSite differently. I do not depend on that history. The cookie options in ASP.NET Core set Lax or Strict in code, where review can see it.",
+    "followUps": [
+      "Which SameSite value do you start with for a session? — Lax. It still allows a top-level navigation into the app and it withholds the cookie on a cross-site POST.",
+      "When is SameSite None legitimate? — When a cookie truly must be sent cross-site, and only together with Secure. It is not how I glue a SPA on another domain to our API.",
+      "Are app.contoso.com and docs.contoso.com same-site? — Yes. Same-site is the registrable domain. They are different origins, and SameSite will not isolate them from each other.",
+      "Does Lax replace an antiforgery token? — No. It blocks one important class of cross-site posts. Subdomains, older clients, and GET requests that change state still need an explicit design."
+    ]
+  },
+  {
+    "id": "sec-016",
+    "topicId": "security",
+    "title": "A cross-site POST changed patient data",
+    "prompt": "A tester on a different site submitted a state-changing request to your cookie-authenticated API and the change was saved. How do you confirm it is cross-site request forgery and what do you change first?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "csrf",
+      "cookies",
+      "antiforgery",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "If a browser on another site can change data while our session cookie is the only credential, I treat it as cross-site request forgery until the evidence says otherwise. I would look at the cookie's SameSite, Secure, and HttpOnly flags, and at whether the endpoint accepts a simple form post with no custom header and no antiforgery token. I would reproduce it only inside a test environment, with a test account, by hosting a page on a different site and seeing whether the browser attaches the cookie.\n\nThe fix is to set SameSite to Lax or Strict, to require an antiforgery token on unsafe methods, and to stop using GET for anything that writes. I would also check CORS. If we reflect any origin and allow credentials, a script on that site can read the response as well, which is a bigger hole than the form post. After the fix, the same test account from the other site should get a rejection, and a same-origin call from our SPA should still succeed.",
+    "explanation": "Clarify: Which endpoint changed data, was the caller a browser or a script, was the session cookie attached, and is the SPA same-site with the API? Confirm whether the environment was production or a sanctioned test, and whether any patient outside the test tenant was touched.\n\nHypotheses: The session cookie is `SameSite=None` or has no SameSite and was treated as cross-site-capable. The endpoint performs a write with cookie authentication and no antiforgery check. The action is reachable with a simple content type that does not trigger a CORS preflight. A CORS policy reflects arbitrary origins and allows credentials, so the other site can also read the result.\n\nDiagnostics: In the browser cookie panel, record SameSite, Secure, and Domain for the session cookie. In the ASP.NET Core cookie options, confirm the value we think we set. Review the endpoint for `[ValidateAntiForgeryToken]`, an endpoint filter, or a missing check on POST. Check CORS configuration for `AllowCredentials` combined with a reflected origin. Reproduce with a fixture user in a non-production environment and compare a same-origin call, which should succeed, with a cross-site call, which should fail. Search access logs for the unexpected origin on that route.\n\nFix: Set the session cookie to Lax or Strict and Secure. Add antiforgery validation on POST, PUT, PATCH, and DELETE. Reject writes that arrive as GET. If the SPA is a different site, do not paper over it with `SameSite=None`. Move to a same-site backend-for-frontend or use a bearer token the other site cannot silently attach. Rotate nothing about the user password unless the test showed a real account was changed. Restore any test data the proof modified.\n\nPrevention: New cookie-authenticated endpoints fail review without an antiforgery story. An integration test hosts the caller as a different site and expects rejection. CORS allowlists are explicit. State changes are never safe methods. The threat model names CSRF next to the cookie decision so it is not rediscovered in production.",
+    "followUps": [
+      "Why did the browser send the cookie at all? — Cookie authentication is automatic. If SameSite allows the request, the browser attaches the session without any script reading the cookie.",
+      "Which methods need the antiforgery check? — POST, PUT, PATCH, and DELETE. GET, HEAD, and OPTIONS must not change state, so they are the wrong place to hang a write.",
+      "What if the single-page app really is on another site? — Then a cookie session is the wrong credential. Use a same-site backend-for-frontend, or a bearer token that script must attach on purpose.",
+      "How do you keep this from returning in a new controller? — A shared filter validates antiforgery on unsafe methods, and a test from another site is part of the template for cookie-authenticated APIs."
+    ]
+  },
+  {
+    "id": "sec-017",
+    "topicId": "security",
+    "title": "Stopping XSS without blocking features",
+    "prompt": "Clinicians need to see names, notes, and a small amount of formatted text that originated from users. How do you prevent cross-site scripting in a Razor and React stack without pretending input validation is the control?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "xss",
+      "encoding",
+      "csp",
+      "react"
+    ],
+    "spokenAnswer": "Cross-site scripting happens when data we did not write is interpreted as script in somebody's browser. The control is encoding at the point of output, in the right context, plus a Content-Security-Policy that limits damage when a page bypasses the encoder. Razor HTML-encodes expressions by default. React escapes text nodes by default. I keep those defaults. The holes are `Html.Raw`, `dangerouslySetInnerHTML`, assigning to `innerHTML`, and building script or URLs by string concatenation.\n\nA name is allowed to contain characters that are special in HTML. I do not reject those characters at the door and call that security. I store the name and encode it on the way out. If a note truly needs limited formatting, I sanitize it on the server with an allowlist of tags and attributes, then still encode anything outside that allowlist. The session cookie is HttpOnly so script cannot copy it. CSP uses a nonce for scripts, blocks object embeds, and locks `base-uri` and frame ancestors. Validation remains for business rules such as length and required fields. It is not the XSS control.",
+    "explanation": "Encoding is contextual. HTML text, an HTML attribute, a URL, and a JavaScript string each need a different encoder. Razor's `@` expression is HTML encoding. It is the right tool in element content and the wrong thing to rely on inside a script block or an inline event handler, which is one reason those handlers should not exist. React's text interpolation follows the same idea. Bypassing it to render saved HTML reopens the hole for every user who views that record, which in a clinical app is a stored cross-site scripting bug, not a reflected one.\n\nLinks need a scheme allowlist. I accept `https` for external links and relative URLs we generate. I do not take a URL from the user and drop it into `href` unchecked, because some schemes execute in the browser. Rich text, if product requires it, goes through a maintained sanitizer on the server with a small allowlist. I do not build that sanitizer from regular expressions. The sanitized result is what we store, or we store the original and sanitize on every read. Sanitizing only in the client lets a different client skip it.\n\nCSP is the second layer. A policy with `script-src` limited to our origin or to per-request nonces, `object-src 'none'`, `base-uri 'self'`, and `frame-ancestors 'none'` means an injected snippet has nowhere useful to run or to be framed. I start with report-only mode long enough to see what the app actually loads, then enforce. `'unsafe-inline'` without nonces is how a CSP looks strict in a header and still allows injected script.\n\nHttpOnly on the session cookie does not stop script from calling our API as the user. It stops script from stealing the cookie for later. That is why the encoding fix is mandatory even when we like our cookie flags. I add a regression test that saves a name containing characters special to HTML and asserts the response contains them only in encoded form.",
+    "followUps": [
+      "Why is rejecting angle brackets in names the wrong control? — Names can legitimately contain characters that HTML treats as markup. Encoding on output is what makes them safe. Rejection breaks real users and still misses other contexts.",
+      "Which APIs bypass the framework encoder? — `Html.Raw` in Razor, `dangerouslySetInnerHTML` and `innerHTML` in React, and any helper that marks a string as already safe.",
+      "Where should rich text be sanitized? — On the server, with an allowlist library, before it is stored or on every read. Sanitizing only in one client leaves every other client exposed.",
+      "What does HttpOnly not solve? — Script that cannot read the cookie can still call our origin as the signed-in user. Encoding and CSP are what stop that script from running."
+    ]
+  },
+  {
+    "id": "sec-018",
+    "topicId": "security",
+    "title": "CORS is not an authentication check",
+    "prompt": "A service has no authentication and the team says that is fine because CORS allows only the company single-page app. Why does that not protect the API, and how would you configure CORS if cookies are involved?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "cors",
+      "authentication",
+      "spa",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "CORS is a browser rule about which web pages may read a response from another origin. It is not authentication, and it is not a firewall. A browser may still send the request. For a simple request it sends it and then hides the response if CORS fails. Non-browser clients ignore CORS completely. Anyone with curl, a mobile app, or another backend can call an API that relies on CORS alone.\n\nIf the API needs a caller to be allowed, it needs authentication and authorization. CORS only decides whether a particular web origin may see the bytes. When I do configure it, I allowlist exact origins. I do not reflect the incoming Origin header. `Access-Control-Allow-Origin` of star cannot be combined with credentialed cookies, and browsers reject that combination. ASP.NET Core throws if you ask for any origin together with credentials, which is the framework stopping a real mistake. I do not work around that throw.",
+    "explanation": "The same-origin policy stops script on one origin from reading a response from another. CORS headers relax that policy. `Access-Control-Allow-Origin` names who may read. `Access-Control-Allow-Credentials` allows cookies and authorization headers to be exposed to that script. Neither header checks a password, a token, or a user.\n\nReflecting whatever Origin the browser sent, and allowing credentials, means any site can make a signed-in browser call our API and read the body. That is cross-origin data theft sitting on top of a cookie session. The safe configuration is an explicit list of origins we operate, methods we intend, and headers we intend. Wildcards on subdomains are risky unless we truly control every host under that parent. A preview deployment on a random host gets added on purpose, not by pattern.\n\nPreflight does not save an unauthenticated API. It is an extra request the browser makes for some cross-origin calls. Another program will not send it and will not care if it would have failed. I still require authentication on the actual request. I do not put secrets in a CORS response header, and I keep `Access-Control-Max-Age` modest so a bad allowlist does not stick in browsers for days.\n\nIn review I look for `AllowAnyOrigin`, `SetIsOriginAllowed` that returns true, and a policy that echoes the request origin. Those are the configurations people reach for when a front-end developer is blocked and a deadline is close. The right unblock is to add the real origin. If the SPA and the API are the same origin because a backend-for-frontend serves both, browser calls do not need CORS at all, which removes a class of mistakes.",
+    "followUps": [
+      "Does a failed CORS check stop the request from reaching the server? — Not for a simple cross-origin request. The browser sends it and withholds the response from script. Other programs never perform the check.",
+      "Why is a reflected Origin header dangerous with cookies? — Any site can then make the victim's browser call us and read the response. That is credentialed cross-origin access, not a lockdown.",
+      "What does ASP.NET Core do with any origin plus credentials? — It throws. That combination is illegal in browsers. I keep the exception and allowlist real origins instead of catching it.",
+      "When can you delete the CORS policy entirely? — When the browser only talks to the same origin, such as a backend-for-frontend serving the SPA. Server-to-server calls never needed CORS."
+    ]
+  },
+  {
+    "id": "sec-019",
+    "topicId": "security",
+    "title": "JwtBearer setup that fails closed",
+    "prompt": "Show an ASP.NET Core JwtBearer setup that loads metadata, rejects unknown tenants, and logs authentication failures without recording the token. Which debug shortcuts must not ship?",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "jwt",
+      "aspnet-core",
+      "entra-id",
+      "logging"
+    ],
+    "spokenAnswer": "I register JWT bearer authentication against the Entra authority, require HTTPS metadata, and keep inbound claim mapping off so `tid` and `oid` stay short names. Audience and issuer validation stay on. In `OnTokenValidated` I compare the tenant id with the allowlist of customers we actually host. A token signed by Entra for some other tenant is not our user, even though the signature is real. If the tenant is unknown I call `Fail` on the context.\n\nIn `OnAuthenticationFailed` I log the exception type and nothing else. I do not log the Authorization header, the raw token, or claim values that are identifiers we would not put in an application log. The debug shortcuts I refuse to ship are disabling audience validation, disabling issuer validation, and a custom signature validator that accepts the token without checking it. Those show up when a developer is trying to get a 401 to stop, and they turn the API into a parser.",
+    "explanation": "Bug: The configurations I reject are `ValidateAudience = false`, `ValidateIssuer = false`, and any signature validator that returns success without using the issuer's keys. Each one is a switch that makes a forged or mis-issued token look acceptable. Turning them on in a development appsettings file is how they leak into production through a copied block.\n\nApproach: The sketch keeps metadata discovery, then adds two behaviors the happy-path sample usually omits. First, a tenant allowlist inside `OnTokenValidated`. Signature proves Entra issued the token. It does not prove this API is allowed to serve that tenant. Multi-tenant app registrations make this bug likely, because any tenant can obtain a token for a multi-tenant client unless the API checks `tid`. Second, a log statement that records the failure class so we can alert, without recording the credential.\n\n`MapInboundClaims = false` avoids a second class of outage, where the policy looks for `tid` and the handler has rewritten claims to long XML schema names. I set `RoleClaimType` to `roles` and the name claim type to `oid` so `User.Identity.Name` is the stable object id, not a mutable username.\n\n`context.Fail` in `OnTokenValidated` produces a failed authentication rather than a principal that later middleware might treat as anonymous-or-success inconsistently. I still have a fallback authorization policy that requires an authenticated user, so a handler bug fails closed. Tests cover three tokens: our tenant and audience, a foreign tenant with a valid signature from the test issuer, and a token with the audience of a different API. Only the first succeeds.",
+    "codeLanguage": "csharp",
+    "code": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(options =>\n    {\n        options.Authority = $\"https://login.microsoftonline.com/{tenantId}/v2.0\";\n        options.Audience = \"api://clinical-api\";\n        options.RequireHttpsMetadata = true;\n        options.MapInboundClaims = false;\n        options.TokenValidationParameters.NameClaimType = \"oid\";\n        options.TokenValidationParameters.RoleClaimType = \"roles\";\n        options.TokenValidationParameters.ClockSkew = TimeSpan.FromMinutes(1);\n        options.Events = new JwtBearerEvents\n        {\n            OnAuthenticationFailed = context =>\n            {\n                var logger = context.HttpContext.RequestServices\n                    .GetRequiredService<ILoggerFactory>()\n                    .CreateLogger(\"JwtBearer\");\n                logger.LogWarning(\n                    \"JWT rejected ({ExceptionType}).\",\n                    context.Exception.GetType().Name);\n                return Task.CompletedTask;\n            },\n            OnTokenValidated = context =>\n            {\n                var tid = context.Principal?.FindFirst(\"tid\")?.Value;\n                if (tid is null || !allowedTenants.Contains(tid))\n                    context.Fail(\"Tenant is not registered for this API.\");\n                return Task.CompletedTask;\n            }\n        };\n    });",
+    "followUps": [
+      "Why is a valid Entra signature not enough in a multi-tenant app? — Any tenant can be issued a token for a multi-tenant registration. The API still has to allowlist `tid` for customers it actually serves.",
+      "What must the authentication-failed log omit? — The raw token, the Authorization header, and clinical claim values. The exception type is enough to alert on.",
+      "Which three switches must not be the fix for a 401? — Disabling audience checks, disabling issuer checks, and replacing signature validation with a delegate that accepts the token.",
+      "Why set the name claim type to oid? — The object id is stable. `preferred_username` and email change, and they are the wrong key for an authorization lookup."
+    ]
+  },
+  {
+    "id": "sec-020",
+    "topicId": "security",
+    "title": "Roles, claims, and authorization policies",
+    "prompt": "Compare roles, claims, and authorization policies in ASP.NET Core. Where would you still use a role, and when does a policy express the rule better than a role check in a controller?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "authorization",
+      "claims",
+      "roles",
+      "policies"
+    ],
+    "spokenAnswer": "A claim is a single fact about the principal, such as the object id, the tenant, a scope, or a role name. A role is just a claim we have agreed to treat in a special way, which is why `[Authorize(Roles = \"Clinician\")]` works. A policy is a named set of requirements. Handlers decide whether the principal, and sometimes the resource, meets them.\n\nI still use a role when the business rule really is membership in a coarse group and that group is assigned in the identity provider. I reach for a policy as soon as the rule is a combination: this scope, this tenant, and this kind of operation. Scattering `User.IsInRole` through controllers duplicates the rule and misses the new endpoint. Policies live in one registration, they are easy to test without a web host, and they can grow into resource-based checks without changing every action signature. The controller then says `[Authorize(Policy = \"CanReadPatient\")]` and does not re-implement the decision.",
+    "explanation": "Claims are the raw material. Anything in the token or the cookie ticket can be a claim, which is also why I do not let the client POST extra claims and merge them into `User`. Roles are convenient because the framework already knows how to require them, and Entra app roles arrive as `roles` claims. They become a problem when \"Clinician\" is used to mean \"may read this patient,\" \"may prescribe,\" and \"may export the tenant.\" One coarse role cannot express those differences, and everyone ends up in the powerful role so the UI stops failing.\n\nA policy can require an authenticated user, a specific claim, a role, and a custom requirement together. That composition is the feature. `FallbackPolicy` requiring an authenticated user means a new endpoint is closed unless someone marks it anonymous on purpose. I prefer that fail-closed default in a regulated API. `AllowAnonymous` then stands out in review.\n\nPolicies also give one place to fix the Entra scope quirk. Delegated scopes often arrive as one space-separated `scp` string, so a naive exact-match role-style check does not see a single scope inside it. A policy requirement splits that string. Role claims that the JWT handler has already split into multiple claims behave differently. I do not assume `scp` and `roles` have the same shape.\n\nI test policies with `IAuthorizationService` and a constructed `ClaimsPrincipal`, without spinning the server, and I add one web test that an anonymous request is rejected by the fallback. Role checks inside an `if` in the action tend to return 200 with a partial body when the developer forgets a branch. A failed policy becomes 403 before the action runs, which is the behavior I want.",
+    "followUps": [
+      "Is a role anything other than a claim? — In ASP.NET Core a role is a claim of the role claim type. The framework adds helpers, but there is no second security system underneath.",
+      "When is a role still the right tool? — When the identity provider assigns a coarse job function and the rule is only membership in that function. The moment you combine facts, move the rule to a policy.",
+      "What does a fallback policy buy you? — New endpoints require an authenticated user unless they are explicitly anonymous. The safe default is closed.",
+      "Why are scope checks easy to get wrong on Entra tokens? — `scp` is often one space-separated string. An exact equality check against a single scope name misses it when several scopes were granted."
+    ]
+  },
+  {
+    "id": "sec-021",
+    "topicId": "security",
+    "title": "A policy that requires a scope and tenant",
+    "prompt": "Write a policy-based authorization setup that requires an authenticated user by default, demands the Patients.Read delegated scope even when several scopes arrive in one claim, and requires a tenant claim.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "authorization",
+      "policies",
+      "scopes",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "I set a fallback policy that requires an authenticated user, so a new endpoint is not public because someone forgot an attribute. The named policy `CanReadPatient` requires that authenticated user, requires a non-empty tenant claim, and checks the delegated scope by splitting the `scp` claim on spaces. Entra often sends every scope in a single string. `RequireClaim` looks for an exact value, so it misses `Patients.Read` when the claim is `Patients.Read Patients.Write`.\n\nMicrosoft Identity Web has a scope helper that does this split. I still want the team to know why it exists. Application-only tokens carry `roles` instead of `scp`, so I do not silently accept a daemon on this user policy. A daemon gets a different policy that requires its app role. The controller asks for the policy by name and does not repeat the check in the action.",
+    "explanation": "Approach: Register a fail-closed fallback policy, then a named policy whose scope check understands a space-delimited `scp` claim. Require `tid` so a token with no tenant cannot reach a patient route and rely on a missing filter later. Keep this policy delegated-only.\n\n`RequireClaim(\"scp\", \"Patients.Read\")` is the bug I am avoiding. IdentityModel represents a space-delimited scope claim as one claim unless something splits it. Exact match then fails open in the wrong direction during testing, and people \"fix\" it by deleting the scope requirement. The assertion splits on whitespace and looks for the one scope we need. An empty `scp` fails. A token that only has `roles` fails this policy, which is what I want for an endpoint that must run as a user.\n\nThe fallback policy is evaluated when the endpoint does not specify its own policy. Combined with the named policy on patient routes, anonymous callers get 401 and authenticated callers without the scope get 403. I confirm the JWT bearer handler is not mapping claim types to long URIs, because this policy looks for the literal `scp` and `tid`. If `MapInboundClaims` is true, these names will not be there and every call will 403 after a framework upgrade.\n\nI unit-test the policy with three principals: scope plus tenant, scope string containing the needed scope among others, and a principal that only has an app role. Only the first two succeed. An endpoint test covers the anonymous case so the fallback cannot be removed unnoticed. Resource-level checks, such as whether this user may open this patient id, stay in a resource-based handler. This policy only answers whether the token is the kind of token allowed to attempt a read.",
+    "codeLanguage": "csharp",
+    "code": "builder.Services.AddAuthorization(options =>\n{\n    options.FallbackPolicy = new AuthorizationPolicyBuilder()\n        .RequireAuthenticatedUser()\n        .Build();\n\n    options.AddPolicy(\"CanReadPatient\", policy =>\n    {\n        policy.RequireAuthenticatedUser();\n        policy.RequireAssertion(context =>\n            !string.IsNullOrEmpty(context.User.FindFirst(\"tid\")?.Value));\n        policy.RequireAssertion(context =>\n        {\n            var scope = context.User.FindFirst(\"scp\")?.Value ?? string.Empty;\n            return scope.Split(' ', StringSplitOptions.RemoveEmptyEntries)\n                .Contains(\"Patients.Read\", StringComparer.Ordinal);\n        });\n    });\n});",
+    "followUps": [
+      "Why does RequireClaim fail when the user was granted two scopes? — Entra puts delegated scopes in one space-separated `scp` string. Exact match looks for a claim whose entire value is only Patients.Read.",
+      "What does the fallback policy change for a new controller? — The new controller requires an authenticated user even if nobody remembered an Authorize attribute. Anonymous becomes an explicit choice.",
+      "How should a daemon token be authorized differently? — On a separate policy that requires its application role. Do not loosen CanReadPatient so a missing scp claim succeeds.",
+      "Which claim-mapping setting can make this policy fail closed by accident? — MapInboundClaims left on, because the handler rewrites short names and the policy will not find scp or tid."
+    ]
+  },
+  {
+    "id": "sec-022",
+    "topicId": "security",
+    "title": "Resource-based authorization on a chart",
+    "prompt": "A policy says the caller is a clinician, and the action then loads whatever patient id was in the route. Why is that incomplete, and how does resource-based authorization close the gap?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "authorization",
+      "resource-based",
+      "idor",
+      "multi-tenant"
+    ],
+    "spokenAnswer": "A role or a scope answers whether this kind of caller may attempt this kind of operation. It does not answer whether this caller may open this chart. If the action loads by the route id after a role check, any clinician who can guess or obtain an id can read another patient. That is an object-level authorization bug, including across tenants when the query is not filtered by tenant either.\n\nResource-based authorization loads the patient first, then asks `IAuthorizationService` to authorize this user against this instance for a named policy. The handler sees the resource. It can require the tenant on the row to match the tenant on the token, and it can require an assignment, a care relationship, or an explicit break-glass grant. The controller does not contain a private copy of that if-statement. If the check fails I return the same not-found response I return for a missing id, and I write an audit record either way. Unpredictable identifiers are defense in depth. They are not the control.",
+    "explanation": "The framework's role check runs before the action and has no patient in hand. That ordering is why teams stop at `[Authorize(Roles = \"Clinician\")]` and then trust the route. The missing step is an authorization decision that depends on data. `AuthorizeAsync(user, patient, \"OpenChart\")` passes the entity as the resource. A handler registered for that requirement and that resource type either succeeds or does not. Failure of the requirement becomes a forbidden result from the authorization service.\n\nI still separate \"no such row\" from \"row exists but you may not have it\" only inside the server. Callers often get 404 for both, because a 403 confirms the identifier. The audit log records the denied attempt with the actor and the id, so we do not lose the security signal by hiding it in the HTTP status. Break-glass is a different requirement, with its own reason code and a louder audit event, not a boolean the client posts.\n\nHandlers should not duplicate data access that ignores tenant scope. The query that loads the patient already includes the tenant when the tenant is part of the key. The handler then checks the relationship the query cannot express cleanly, such as membership in the care team. Doing only the query filter and skipping the handler is sometimes enough, but then every new query must remember the filter. A handler called from one application service is easier to audit than twenty queries.\n\nI do not call `Fail` unless I mean to block every other handler. Not calling `Succeed` is enough for a required handler, and `Fail` short-circuits the rest. Tests construct a patient in tenant A and a principal in tenant B and expect failure, then an assigned clinician and expect success. Those tests do not need a token signed by Entra. They need a principal and an entity.",
+    "followUps": [
+      "Why is a GUID in the route not sufficient authorization? — Identifiers leak through logs, referrers, and other API responses. Unguessable is not the same as allowed. The check is still required.",
+      "When do you return 404 instead of 403? — When confirming that the id exists would help someone enumerate records. Internally you still audit the denial as a denial.",
+      "Where should the handler get the patient from? — The application service loads it, then passes that instance to IAuthorizationService. The handler should not trust a patient DTO the client posted.",
+      "What is the difference between not succeeding and calling Fail? — Not succeeding leaves room for another handler. Fail short-circuits the requirement, which is wrong if a second handler could legitimately allow the call."
+    ]
+  },
+  {
+    "id": "sec-023",
+    "topicId": "security",
+    "title": "Managed identity instead of a secret",
+    "prompt": "The API needs to read Key Vault and connect to Azure SQL. Why prefer a managed identity over a client secret, and how do you keep DefaultAzureCredential from choosing the wrong account in production?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "managed-identity",
+      "azure",
+      "key-vault",
+      "least-privilege"
+    ],
+    "spokenAnswer": "A managed identity is an Entra principal that Azure attaches to the compute resource. App Service, Functions, a virtual machine, or a Kubernetes workload identity can ask the platform for a token. There is no client secret in app settings, no secret in the pipeline, and nothing to commit to git. I grant that principal the least privilege it needs: get and list on specific Key Vault secrets, and a contained database user for Azure SQL. I do not grant it owner on the subscription.\n\nSystem-assigned identity dies with the resource. User-assigned identity has its own life cycle and can be shared on purpose. In production I construct `ManagedIdentityCredential` with the client id when the identity is user-assigned, rather than `DefaultAzureCredential`. The default chain also probes developer tools and environment secrets. That is convenient on a laptop and surprising in a cluster if a leftover client secret is present. Local development uses `az login` or a separate dev application, not a copy of production credentials.",
+    "explanation": "The operational win is rotation and theft. A client secret is a password. It expires, it gets copied into a ticket, and it works from anywhere on the network. A managed identity token is issued to that compute resource through the platform. You still treat the token as a bearer credential in memory, which is why a server-side request feature must not be able to call the instance metadata address. Blocking link-local destinations on any user-influenced outbound call is part of protecting the identity.\n\nLeast privilege is a role assignment, not a code comment. The API identity can read secrets. A separate identity used by the deployment pipeline can set them. The API should not be able to write vault access policies. SQL access is an Entra user in the database with the roles that schema needs, not `db_owner` because the first connection failed. Connection strings then carry an authentication mode, not a password.\n\n`DefaultAzureCredential` is a chain. Order and members vary by version, and a chain that works on a developer machine can pick a different credential in production or spend startup time probing ones that will never succeed. I use the managed identity credential explicitly in the production composition root. I exclude interactive and Visual Studio credentials from any shared factory. Integration tests use a fake or a dedicated test identity, not a production vault.\n\nLocal development stays on a developer identity with access to a dev vault. User secrets and `dotnet user-secrets` are for the rare secret that cannot be an identity, and that file is outside the repository. When a secret really is required, Key Vault references or the SDK retrieve it at runtime. The application never logs the secret value after it loads it.",
+    "followUps": [
+      "What is the difference between system-assigned and user-assigned identity? — System-assigned is tied to one resource and deleted with it. User-assigned is its own principal, which you attach to the resources that should share that life cycle.",
+      "Why avoid DefaultAzureCredential in production code? — The chain probes several credential types, including developer and environment secrets. An explicit managed-identity credential cannot silently become a laptop login.",
+      "How do you limit blast radius on Key Vault? — Grant get on the specific secrets the process needs, use a different principal for writers, and do not give the API permission to change access policies.",
+      "Which outbound bug undermines managed identity? — A feature that fetches a caller-supplied URL and can reach link-local addresses, including the instance metadata service. Block those destinations."
+    ]
+  },
+  {
+    "id": "sec-024",
+    "topicId": "security",
+    "title": "A profile update set IsAdmin true",
+    "prompt": "A user updated their profile and the JSON body included isAdmin true. The account became an administrator. Walk through how that binding bug happens in ASP.NET Core and how you remove it.",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "overposting",
+      "aspnet-core",
+      "input-validation",
+      "authorization"
+    ],
+    "spokenAnswer": "This is overposting, also called mass assignment. The action took a model that included `IsAdmin`, the JSON serializer set the property because it was there, and the save path copied the incoming object onto the entity. The user did not need a special tool. They sent a field the UI never shows. I would confirm the action parameter type and whether it is the persistence entity or a DTO that still has privileged properties.\n\nThe fix is an input type that only has the fields a profile update may change, such as display name and phone, and an explicit map onto the entity. `IsAdmin`, tenant id, and role are set by a different privileged operation, not by this endpoint. I add a test that posts the extra field and asserts the stored role did not change. Ignoring unknown JSON properties is the serializer default and does not save us if the property exists on the type we bind.",
+    "explanation": "Clarify: Which action bound the body, what CLR type was the parameter, is the application using MVC or minimal APIs, and did the saved row change `IsAdmin` only or also tenant and role? Confirm whether this was a test account and whether any other account was changed the same way.\n\nHypotheses: The endpoint binds the entity or a DTO that includes privileged properties. A mapper copies incoming members by convention, including ones the UI does not send. A client, or an intermediary, was allowed to set role because the team trusted the front end to hide the field. JSON was merged onto an existing entity that the caller loaded by id, so unspecified fields stayed and specified privileged fields changed.\n\nDiagnostics: Read the action signature and the record or class it binds. Post a profile update, in a test, that includes `isAdmin` and a foreign `tenantId`, and read the stored row. Check AutoMapper or similar profiles for `CreateMap` that maps the request onto the entity. Check whether `[Bind(Include = ...)]` was used on an entity, which is brittle compared with a purpose-built input type. Confirm the serializer is not using a custom contract that accepts every public property on the domain model.\n\nFix: Introduce a `ProfileUpdate` type with only mutable profile fields. Map field by field in the application service. Load the entity by the authenticated user id, not by an id in the body. Keep role changes on an admin endpoint protected by its own policy. Add the regression test with the extra properties. If a real account was elevated, revoke the admin role, review the audit log for actions taken while elevated, and reset sessions for that user.\n\nPrevention: Persistence models are not request models. Convention-based mappers need an explicit allowlist. Contract tests fail when a privileged property appears on a public input DTO. Review guidance for new endpoints includes \"which fields is the caller allowed to write\" as a required line in the pull request.",
+    "followUps": [
+      "Why does System.Text.Json not already prevent this? — Unknown properties are ignored. The bug is that isAdmin is a known property on the type being deserialized, so the serializer sets it.",
+      "Is the Bind include list a good fix? — It can limit form binding, and it is easy to forget when a property is added. A dedicated input type makes the allowed fields obvious.",
+      "Where should tenant id come from on a write? — From the authenticated principal, not from the body. The body is data. The principal is the caller.",
+      "What test locks the fix in place? — A profile update that also posts isAdmin and a different tenant id, asserting neither privileged column changed."
+    ]
+  },
+  {
+    "id": "sec-025",
+    "topicId": "security",
+    "title": "A webhook caller reached an internal host",
+    "prompt": "Your product fetches a customer-supplied webhook URL and a tester made it call a host that is not on the public internet. How do you stop server-side request forgery at the level of URL validation and blocked address ranges?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "ssrf",
+      "webhooks",
+      "network",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "If our server will connect to a URL a customer supplies, the customer can aim that connection at internal systems unless we validate the destination. I treat this as server-side request forgery. The first control is an allowlist of https hosts we explicitly permit, not a denylist of bad names. The second control runs after DNS resolution and again on every redirect: reject loopback, private, link-local, and other non-routable addresses. Link-local matters because cloud instance metadata lives in that class of address, and a managed identity token can be requested from there by anything that can make the call.\n\nI would disable the feature or enforce the allowlist before debating a perfect resolver. I would not return the internal response body to the customer. Prevention is a shared HTTP client wrapper so a new feature cannot call `HttpClient` on a raw string and skip the check.",
+    "explanation": "Clarify: Which feature made the outbound call, was the URL taken from the customer or composed from customer data, did the connection follow redirects, and did any internal response body get stored or returned? Confirm whether production credentials or metadata addresses were contacted, using logs of destination host only, not a copied response body.\n\nHypotheses: The code passes the customer string to `HttpClient` with no allowlist. DNS resolved a public name to a private or link-local address. A redirect hopped from an allowed host to an internal one. The client accepted a non-https scheme or an unexpected port. A denylist blocked one hostname and missed the address class.\n\nDiagnostics: Read the outbound path and list every `HttpClient` call that uses user input. In a non-production environment, point the feature at an allowlisted test host and at a reserved internal address and compare. Inspect logs for destinations that are not on the allowlist. Check whether redirects are enabled and whether each hop is validated. Confirm the metadata network is unreachable from this subnet as a platform control, not as the only control.\n\nFix: Stop fetching unapproved hosts. Enforce https, an explicit host allowlist, and port 443. Resolve the name and refuse loopback, RFC1918 private ranges, link-local addresses, and IPv6 unique-local and link-local ranges. Re-check after every redirect and disable automatic redirects if you cannot. Do not return the upstream body to the caller when the check fails. If logs show a metadata address was reached, rotate the workload identity and any secrets that identity could read, and investigate from the cloud audit log.\n\nPrevention: One typed client owns outbound fetches and rejects everything else. Tests cover a private address, a link-local address, a redirect to one of those, and a host that is not on the allowlist. Network policy blocks the instance metadata path from application subnets that do not need it. Code review treats a new `HttpClient` call on a user-controlled URI as a security change.",
+    "followUps": [
+      "Why is a denylist of hostnames weaker than an allowlist? — There are many ways to name an internal address. An allowlist of https hosts you operate or explicitly trust is the smaller set you can actually review.",
+      "Why check the address after DNS? — A name can look public and resolve to a private or link-local address. The connection uses the address, so the address is what you must reject.",
+      "What do redirects change? — The first host can be allowed and the next hop can be internal. Validate each hop or refuse to follow redirects.",
+      "What platform control belongs with the application check? — Network policy that prevents the workload from reaching link-local metadata and internal admin ports, so one missed check is not the only barrier."
+    ]
+  },
+  {
+    "id": "sec-026",
+    "topicId": "security",
+    "title": "Another tenant's chart opened by id",
+    "prompt": "A clinician in tenant A requested a patient id that belongs to tenant B and the API returned the chart. How do you confirm the missing object check, fix the query, and decide what status code to return?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "idor",
+      "multi-tenant",
+      "authorization",
+      "audit"
+    ],
+    "spokenAnswer": "The caller was authenticated and still read another tenant's data, so this is broken object-level authorization, sometimes called an insecure direct object reference. The route id was treated as proof that the caller may see that row. I would look at the query and expect to see a filter on the patient id alone. The tenant on the token was probably never added to the WHERE clause, and no handler compared the row's tenant with the caller's tenant.\n\nThe fix is to load and update by patient id and tenant together, then check the care relationship when the role is not enough. I return 404 whether the row is missing or belongs to someone else, so the status code does not confirm the id, and I audit the denied read. GUIDs do not replace that check. I add a test where a user in tenant A requests a fixture id from tenant B and must not see the body.",
+    "explanation": "Clarify: Which route, was the id a GUID or an integer, did the token contain a tenant claim, and was the response the full chart or a thinner DTO? Determine whether this was found in a test tenant or against real records. If real records were exposed, note who accessed them for the incident timeline.\n\nHypotheses: The repository method takes only the patient id. A global query filter for tenant was never registered, or this query uses `IgnoreQueryFilters`. The handler authorized the role and not the instance. A cache key is the patient id without the tenant, so tenant A received tenant B's cached chart. An admin bypass meant for support is left on for every clinician.\n\nDiagnostics: Read the EF or SQL for the action and look for a tenant predicate. Log or trace the parameter values in a test, not in production with clinical columns. Call the endpoint as fixture user A with fixture id B and record the status and whether a body came back. Check cache keys. Confirm the authorization handler for this resource is actually invoked. Search audit or access logs for cross-tenant ids if an audit exists. If it does not, that gap is part of the incident.\n\nFix: Add the tenant predicate to every read and write of that aggregate. Invoke a resource-based authorization check for the care relationship. Return 404 for both missing and forbidden so the API does not confirm identifiers, and write an audit event that records the denial. Purge any cache entries keyed only by patient id. If real charts were viewed, follow the incident process, notify according to policy, and preserve the access log.\n\nPrevention: EF global query filters on tenant id, with tests that `IgnoreQueryFilters` is rare and reviewed. Integration tests for every aggregate: user A cannot read or write id B. Pull requests that add a route parameter named id have to show the tenant predicate. Object-level checks live in the application service, not only in the UI.",
+    "followUps": [
+      "Why return 404 for a row the caller must not see? — A 403 admits the identifier exists. For clinical ids I prefer one not-found response, with the denial still written to the audit log.",
+      "Do random GUIDs remove the need for the check? — No. Ids show up in logs, exports, and other responses. Unpredictable identifiers only reduce guessing. Authorization still has to pass.",
+      "How can a cache reintroduce the bug after the query is fixed? — A cache key of patient id alone serves tenant B's body to tenant A. Include the tenant in the key and do not cache unauthorized results.",
+      "What automated test should exist for every aggregate? — A caller in tenant A requests a fixture identifier from tenant B and receives no chart body, for both GET and any update route."
+    ]
+  },
+  {
+    "id": "sec-027",
+    "topicId": "security",
+    "title": "The token endpoint is being flooded",
+    "prompt": "Sign-in and token requests jumped by orders of magnitude and some legitimate users are now locked out. How do you rate limit authentication endpoints without creating a new way to lock people out on purpose?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "rate-limiting",
+      "authentication",
+      "entra-id",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "I assume password spraying or credential stuffing against the sign-in and token endpoints until the identity logs say otherwise. The immediate control is a rate limit that slows callers without permanently disabling accounts. ASP.NET Core's rate limiter can partition by client IP and, separately, by a hash of the username. I want both. IP alone punishes a clinic behind one NAT and misses a distributed flood. Username alone lets an attacker burn one account from many addresses, and a hard lockout on that account becomes a denial of service against a person they want to silence.\n\nI return 429 with Retry-After, keep the failure body identical whether the account exists or not, and alert on the spike. Multi-factor authentication and phishing-resistant methods do more against stolen passwords than a tighter lockout counter. If the identity provider already throttles, I still protect our own token proxy or BFF so it cannot be used to amplify attempts.",
+    "explanation": "Clarify: Which routes spiked, are they our BFF login, our token proxy, or Entra itself, and are users locked by our Identity lockout or by the identity provider? Estimate whether the traffic is one network, many networks, or many usernames. Confirm no one \"fixed\" it by turning authentication off.\n\nHypotheses: There is no rate limit on `/signin`, the token endpoint, or the password reset start. Account lockout is enabled with a low threshold, so the flood locked real users. The limiter keys only on IP and a shared clinic address exhausted it. An attacker is varying usernames slowly enough to avoid a global limit. Our logs record the submitted password, which turns the incident into a secret-handling incident as well.\n\nDiagnostics: Count 401 and 429 by route for the last day. Compare source addresses and unique usernames in the identity provider's sign-in log. Read the rate limiter policy and the Identity lockout settings. Check whether successful sign-ins from the same users continued from their usual networks. Search logs for password fields or tokens and stop that logging if you find it. Do not export the raw attempt list into a ticket.\n\nFix: Put a fixed-window or sliding-window limiter on authentication routes, partitioned by IP and by a keyed hash of the username, with a low permit count and no queue. Return 429 rather than locking the account outright. If lockout already fired, unlock affected users after confirming the password was not changed, and notify them through a channel you already trust. Turn on or tighten multi-factor authentication for the application. Coordinate with the identity provider's own throttles and smart lockout so two layers do not fight.\n\nPrevention: Authentication endpoints have a limiter in the template. Tests assert a burst receives 429 and that the response body matches the ordinary failure body. Alerts fire on 401 rate before lockout thresholds. Passwords and tokens are classified so they cannot be logged. WAF rules are a complement, not the only control, because a distributed flood will not share one IP.",
+    "followUps": [
+      "Why is account lockout a weak response to a flood? — An attacker who knows a username can lock the real person out. Throttle the attempts and prefer multi-factor authentication over a permanent lock.",
+      "Why limit by username hash and by IP? — IP alone collides on shared NATs and misses distributed attempts. The username partition slows spraying of one account without revealing whether it exists.",
+      "What should the 429 body look like compared with a bad password? — Generic, and no more specific than the ordinary authentication failure. Different messages become an account oracle.",
+      "Which log fields are in scope during the incident? — Counts, routes, and network ranges. Not submitted passwords, refresh tokens, or full Authorization headers."
+    ]
+  },
+  {
+    "id": "sec-028",
+    "topicId": "security",
+    "title": "Entra app registrations and principals",
+    "prompt": "Explain the difference between an Entra app registration and an enterprise application, and which settings you review before a confidential API and a public SPA share or split a registration.",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "entra-id",
+      "app-registration",
+      "service-principal",
+      "oauth"
+    ],
+    "spokenAnswer": "The app registration is the application object. It is the definition: client id, redirect URIs, exposed scopes, and app roles. The enterprise application is the service principal, the instance of that app inside a tenant, where admin consent and user assignment actually live. A multi-tenant registration has one definition and a principal in each tenant that consents.\n\nI do not put the SPA and the confidential API on one registration if that means a client secret exists for a public client. The SPA platform uses authorization code and PKCE and has no secret. The API is a separate registration that exposes scopes and app roles. Redirect URIs are exact. The API's audience is its application ID URI. Certificates or federated credentials beat secrets. If the registration is multi-tenant, the API still allowlists customer tenant ids. Signing keys from Entra prove the token is genuine. They do not prove the tenant is our customer.",
+    "explanation": "People use the portal words interchangeably and then consent in the wrong tenant. The registration holds the credentials and the API surface. The service principal holds the grants. Deleting a secret on the registration affects every tenant. Removing consent on one enterprise app does not. When a production incident says \"the app lost access,\" I ask which object changed.\n\nPlatform settings matter. A SPA registration that also has a secret has already leaked that secret to every browser. I split public and confidential clients. Redirect URIs for the SPA are the real origins only, with no wildcards and no open-ended reply URL. The confidential BFF or API uses a certificate, a managed identity, or a federated credential from the pipeline. Secret expiry is both an outage waiting to happen and a value that ends up in config files.\n\nExpose an API on the resource registration: application ID URI, delegated scopes for user calls, and app roles for daemon calls. Assign those roles on the enterprise application, not by pasting role names into the client's config and hoping. Optional claims stay minimal. Group claims overflow, so I prefer app roles over dumping every directory group into the token.\n\nSingle-tenant is the default unless we are a real multi-tenant product. Multi-tenant means a user from another directory can attempt sign-in. The API must check `tid` against onboarded customers and must not treat \"signed by Entra\" as \"allowed here.\" Publisher verification and the verified domain on the application ID URI are part of not training users to consent to a lookalike app. I review this list in the pull request that adds a registration, because recreating it later invalidates every token and every consent.",
+    "followUps": [
+      "Which object do you change to remove one tenant's consent? — The enterprise application, the service principal in that tenant. The app registration is the shared definition and is the wrong place for a single-tenant grant change.",
+      "Why must the SPA not have a client secret? — Anything shipped to the browser is public. A secret there is already compromised, and it blurs the public client with the confidential one.",
+      "What extra check does a multi-tenant API need? — An allowlist of customer tenant ids. Entra's signature proves authenticity, not that we have a contract with that tenant.",
+      "Why prefer app roles over emitting every group? — Group claims overflow and bloat tokens. App roles express the permission this application actually understands."
+    ]
+  },
+  {
+    "id": "sec-029",
+    "topicId": "security",
+    "title": "Delegated scopes versus app roles",
+    "prompt": "In an Entra access token, when do you expect a delegated scope versus an application role, and how do you keep a daemon from calling an endpoint that was meant to act as a signed-in user?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "entra-id",
+      "scopes",
+      "app-roles",
+      "authorization"
+    ],
+    "spokenAnswer": "A delegated scope is permission for an application to act as a signed-in user. It shows up in the `scp` claim. The user is present in the token, and the scope is the ceiling on what the app may attempt. It is not proof the user may read every patient. Object-level checks still apply. An application role, granted as an application permission, is permission for the daemon itself. It shows up in `roles`, and there is no user. Those tokens are what client credentials produces.\n\nApp roles can also be assigned to users, so `roles` on a delegated token is a different meaning from `roles` on an app-only token. I look for `scp` or for the application token type before I choose a policy. The user endpoint requires the delegated policy. The nightly job requires a separate policy and a narrow app role. I never accept a missing scope as success, and I never let the daemon send a user id header to opt into the user path.",
+    "explanation": "Entra's portal language is \"delegated permission\" and \"application permission.\" Delegated permissions are scopes. Application permissions are app roles granted to a service principal. Both can be consented by an admin. Only the delegated path has a user to consent as, and even then admin consent is common in enterprises so users are not prompted one by one.\n\nThe API has to branch on token shape. A delegated access token includes `scp` and a user object id. An app-only token includes `roles` and the app id, and the id type claim indicates an application. If I write one policy that says \"scope or role, either is fine,\" the daemon inherits the user endpoint. That endpoint's queries are written as \"the caller's patients,\" which is meaningless for an app, so the developer removes the user filter and the daemon sees everyone. I keep two policies and two application services, or one service that cannot be called without a user principal.\n\nUser-assigned app roles are useful for coarse job function, and they appear alongside `scp`. I still do not treat a role name as permission to skip the tenant and object checks. A role of Clinician means the account is allowed to use clinical features. The chart they open is a separate decision.\n\nTests mint, or construct, both token shapes. The delegated token with `Patients.Read` reaches the read endpoint and still cannot read another tenant. The app-only token with a broad role receives 403 on that same endpoint. The job endpoint accepts the app-only token and rejects the delegated one unless we deliberately designed an interactive admin job. Writing that matrix down is the design. Coding only the happy path is how the matrix collapses.",
+    "followUps": [
+      "Which claim carries delegated scopes in a v2 access token? — `scp`, usually as one space-separated string. Its presence means the token represents a user plus an application.",
+      "Which claim carries application permissions? — `roles`, granted to the service principal. There is no user object id to authorize against a personal chart.",
+      "Why can roles appear on a user token too? — App roles can be assigned to users. Read the token type before you treat roles as permission for the application to act alone.",
+      "What test stops a daemon from using the user route? — An app-only token for that client receives 403 on the user endpoint, even if the role name sounds clinical."
+    ]
+  },
+  {
+    "id": "sec-030",
+    "topicId": "security",
+    "title": "On-behalf-of for a downstream API",
+    "prompt": "A middle-tier API receives a user access token for itself and must call a downstream API as that same user. Explain the on-behalf-of flow at a high level, including the audience change and the error you must not swallow.",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "entra-id",
+      "on-behalf-of",
+      "delegation",
+      "oauth"
+    ],
+    "spokenAnswer": "The incoming access token's audience is the middle API. The downstream API will reject it, and it should. Forwarding that token is not delegation. On-behalf-of asks Entra to exchange the incoming user token for a new access token whose audience is the downstream API, still representing the same user. The middle API authenticates as a confidential client during that exchange. The new token carries delegated scopes for the downstream API, not the middle one's scopes.\n\nI cache that result per user and per scope. One application-wide token would mix users. If Entra says interaction is required, because consent, multi-factor authentication, or conditional access needs the user, the middle tier cannot pop a browser. It returns an authentication challenge to the client that started the call. I do not catch that error and fall back to client credentials. That fallback drops the user and runs with the app's privilege, which is the confused deputy again. Each hop validates its own audience and does its own object-level checks.",
+    "explanation": "On-behalf-of is the OAuth JWT bearer grant used by a confidential middle tier. The middle tier presents the user assertion it just validated and asks for a downstream scope. Entra issues a new token. The user's identity continues. The audience and the scopes change to the downstream resource. Microsoft identity libraries expose this as an on-behalf-of acquisition and handle the cache. I still describe it in review so nobody replaces it with header forwarding.\n\nPreconditions are easy to miss. The middle app is a confidential client, because the exchange needs an app credential. The downstream scope is granted to the middle app, often by admin consent. The first-hop token really was validated: signature, audience, issuer, and lifetime. I do not send an unvalidated bearer string onward as an assertion. The downstream registration trusts tokens minted for itself, not tokens minted for its caller.\n\nThe interaction-required failure is the operational sharp edge. Conditional access can demand a claim the middle tier cannot satisfy silently. The correct propagation is a 401 to the original client so the client can run an interactive login and try again. Swallowing it, retrying forever, or substituting the app's own identity will either incident-page as latency or, worse, succeed with the wrong principal. I log the error code from the identity platform, not the assertion.\n\nAuthorization does not end because the token was exchanged. The downstream API checks its audience and scopes, then checks the object. The middle tier does not get to say \"I already checked\" via a header. If a call chain is three hops, each hop exchanges again or holds a token for the specific audience it calls. There is no single user token that is valid for every API in the estate, and I would reject a design that asked for one.",
+    "followUps": [
+      "Why can't the middle tier forward the access token it received? — The audience is the middle tier. The downstream API must reject a token that was not minted for it.",
+      "What credential does the middle tier need for the exchange? — A confidential-client credential, such as a certificate or managed identity. A public SPA cannot perform on-behalf-of by itself.",
+      "What do you do when Entra requires interaction? — Return an authentication challenge to the original client. Do not replace the user token with a client-credentials token.",
+      "How do you cache the downstream token? — Per user and per scope, the way the identity library cache is partitioned. One shared token would authorize every user as whichever user minted it."
+    ]
+  },
+  {
+    "id": "sec-031",
+    "topicId": "security",
+    "title": "CSP and HSTS response headers",
+    "prompt": "Which security headers do you send from an ASP.NET Core app that serves a clinical UI, what does a useful Content-Security-Policy actually restrict, and when is HSTS safe to turn on?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "headers",
+      "csp",
+      "hsts",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "I send a Content-Security-Policy, Strict-Transport-Security on HTTPS responses, X-Content-Type-Options set to nosniff, and a Referrer-Policy of no-referrer. Frame control belongs in CSP as frame-ancestors none, so another site cannot embed our UI. The useful CSP is the one that limits scripts. default-src self, script-src limited to self or to a per-request nonce, object-src none, and base-uri self. A policy that allows unsafe-inline scripts looks present and does not stop injected script.\n\nHSTS tells the browser to use HTTPS for this host for a long time. I send it only on real HTTPS responses, I start with a moderate max-age, and I add includeSubDomains only after every subdomain can serve HTTPS. Preload is a one-way public list, so I do not preload during a pilot. I deploy CSP in report-only mode first, read the reports, then enforce. Localhost stays out of HSTS so development does not brick itself.",
+    "explanation": "Approach: Set the headers in one place, close to the start of the pipeline, so MVC views, static files, and error responses inherit them. The sketch is explicit about that. `UseHsts` in the framework already refuses to emit HSTS on loopback and on HTTP. If I set the header myself I must copy that care, which is why the sample checks `Request.IsHttps` before adding Strict-Transport-Security.\n\nCSP is a second line behind output encoding, not a replacement. `script-src 'self'` stops a lot of injected inline script and stops the browser from loading scripts from an unexpected host. It breaks applications that depend on inline script, which is the point of a report-only week. Nonces are the grown-up version: the server generates a nonce per response, puts it on the script tags it rendered, and the policy allows only that nonce. I do not add `'unsafe-eval'` to silence a library without a dated exception.\n\n`X-Content-Type-Options: nosniff` stops the browser from sniffing a user-uploaded file into an executable content type. `Referrer-Policy: no-referrer` keeps patient ids in our URLs from leaking to third-party hosts through the Referer header. Permissions-Policy can turn off camera, microphone, and geolocation until a feature needs them. I would rather omit a permission than leave it on by default.\n\nHSTS includeSubDomains on a parent domain will force HTTPS on every subdomain, including ones a marketing vendor still serves over HTTP. I inventory those names first. I do not set a one-year max-age on the first deploy. A bad HSTS header is cached by browsers and is painful to undo. Tests request the home page over the test server and assert the header values, including that an HTTP response does not contain HSTS.",
+    "codeLanguage": "csharp",
+    "code": "app.Use(async (context, next) =>\n{\n    var headers = context.Response.Headers;\n    headers.ContentSecurityPolicy =\n        \"default-src 'self'; script-src 'self'; style-src 'self'; \" +\n        \"img-src 'self' data:; object-src 'none'; base-uri 'self'; \" +\n        \"frame-ancestors 'none'; form-action 'self'\";\n    headers.XContentTypeOptions = \"nosniff\";\n    headers[\"Referrer-Policy\"] = \"no-referrer\";\n    headers[\"Permissions-Policy\"] = \"camera=(), microphone=(), geolocation=()\";\n    if (context.Request.IsHttps)\n    {\n        headers.StrictTransportSecurity = \"max-age=86400\";\n    }\n    await next();\n});",
+    "followUps": [
+      "Why start CSP in report-only mode? — Enforcement will break inline scripts and third-party tags you forgot about. Reports show the real violations before users see a blank page.",
+      "When is includeSubDomains on HSTS dangerous? — When any subdomain still needs HTTP. Browsers will refuse the cleartext site for the whole max-age.",
+      "Why is unsafe-inline a weak script policy? — Injected inline script satisfies the policy. A nonce or a hash is what makes the browser distinguish our script from an attacker's.",
+      "Which header stops patient ids leaking via Referer? — Referrer-Policy set to no-referrer, or a stricter same-origin value if you have measured that you need referrers internally."
+    ]
+  },
+  {
+    "id": "sec-032",
+    "topicId": "security",
+    "title": "A production password landed in git",
+    "prompt": "Someone committed appsettings with a production database password and pushed it to the shared remote. What do you do in the first hour, and why is deleting the file from the latest commit not the end of the incident?",
+    "difficulty": "beginner",
+    "type": "scenario",
+    "tags": [
+      "secrets",
+      "git",
+      "key-vault",
+      "incident-response"
+    ],
+    "spokenAnswer": "I treat the password as compromised as soon as it is on a shared remote. Deleting the file in a new commit leaves it in history, in clones, and in any fork or CI cache that already pulled it. The first move is to rotate the credential at the database, then update the running app through Key Vault or the platform's secret store so production is using the new value. I revoke the old password only after the new one is in place if I must avoid an outage, and I do that in minutes, not after a long history rewrite.\n\nI remove the file from the branch, add it to gitignore, and scan history to see how far it spread. Force-pushing a rewritten history is a team coordination problem and it does not recall copies that left the server. I file the incident without pasting the secret into the ticket. The lasting fix is managed identity or Key Vault so the repository never had a production password to leak.",
+    "explanation": "Clarify: Which secret, which branches, was the push to a private origin or a public fork, and did CI already log the file? Identify every system that accepts that password. Confirm whether the value is a production credential or a local-only password that was misnamed.\n\nHypotheses: The secret is only in one commit on a feature branch that nobody else fetched. It was merged to the default branch and cloned by the whole team. A pipeline printed the config during a failed deploy. The same password is reused in another environment. GitHub or Azure DevOps secret scanning has already raised an alert that nobody owns.\n\nDiagnostics: Use the host's secret scanning alert and a history search such as `git log` with a pickaxe for the setting name, not for the secret value in a chat window. Check pipeline logs for the config file. Check who has cloned the repo and whether a fork exists. Review the database audit log for connections that do not match the application servers, without copying connection strings into the incident channel.\n\nFix: Issue a new password or, better, switch the database to Entra authentication and remove the password. Update the running configuration from Key Vault. Invalidate the old credential. Replace the committed file with a sample that has empty values. Purge the blob from build artifacts. Schedule a history rewrite only if policy requires it and every developer is ready to re-clone. Notify according to the incident process if the credential could access regulated data.\n\nPrevention: Secret scanning and push protection on the remote. A pre-commit scanner such as gitleaks. `dotnet user-secrets` for local development, gitignored appsettings overlays, and managed identity in Azure so production has no password. Pull request review includes a check for private keys and connection strings. Sample config in git uses obvious fake values and comments that point at the vault.",
+    "followUps": [
+      "Why is a follow-up commit that deletes the file not enough? — The secret remains in older commits, in clones, and in CI caches. Anyone with history can still read it, so the credential has to change.",
+      "What do you avoid putting in the incident ticket? — The secret value itself. Name the system and the rotation status. Pasting the password spreads it into another log.",
+      "What should production use instead of a password in config? — A managed identity, or a Key Vault reference resolved at runtime. The repository then has nothing valuable to leak.",
+      "How do developers run the API locally without a shared production secret? — `dotnet user-secrets`, a developer identity, and a non-production database. Local secrets stay outside the work tree."
+    ]
+  },
+  {
+    "id": "sec-033",
+    "topicId": "security",
+    "title": "Bearer tokens showed up in traces",
+    "prompt": "A support engineer found bearer tokens and cookies in Application Insights request traces. How do you contain the exposure and change logging so the next authentication failure does not record a credential?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "logging",
+      "redaction",
+      "tokens",
+      "telemetry"
+    ],
+    "spokenAnswer": "Those traces are copies of credentials. I contain them first: restrict access to the telemetry store, purge or retain-lock the offending records if the platform allows it, and rotate anything long-lived that was logged, especially refresh tokens and session cookies. A short-lived access token is bounded by its expiry, but I still treat the log system as having held it and I check whether the same logger captured refresh tokens.\n\nThen I find the logger. Usual causes are HTTP client logging set to log headers, a middleware that dumps the request, or an exception that includes the Authorization value. I remove those fields and add a redaction step that replaces Authorization, Cookie, and Set-Cookie even if a future developer logs the header collection. I log the authentication failure type, the trace id, and the subject only if that subject is allowed in this telemetry classification. I do not log the token to prove the fix.",
+    "explanation": "Clarify: Which telemetry item, which environment, how long the retention is, and whether the value is an access token, a refresh token, a session cookie, or a connection string. Identify who can query the store. Confirm whether the body of clinical requests is being captured too.\n\nHypotheses: `HttpClient` logging or a diagnostic handler is set to log request headers. Application Insights is collecting request headers by a custom initializer. A catch block logs `exception.ToString()` after someone attached the token to the exception data. A development appsettings with verbose logging was promoted. The support runbook tells people to turn on full body logging and nobody turns it off.\n\nDiagnostics: Search telemetry for the header names, not by pasting a live token into the search box if you can query by item type and time. Read the logging configuration and the telemetry initializer. Review recent changes to `LogLevel` for `System.Net.Http.HttpClient`. Check whether request body logging is enabled for the auth routes. Sample one sanitized record after the fix in a test environment.\n\nFix: Delete or purge the retained items if policy and the product support it, and restrict query access until that is done. Rotate refresh tokens and client secrets that appeared. Disable header and body collection. Add a telemetry processor that drops Authorization, Cookie, and Set-Cookie. If an access token's remaining life is short and it was not a refresh token, document the residual window rather than pretending the log never existed. File the incident without the secret text.\n\nPrevention: A logging allowlist for production: route, status, duration, trace id, and exception type. Redaction tests fail the build if a logger can emit an Authorization header. Verbose HTTP logging is a development-only switch that the production config system cannot turn on. Access to the telemetry workspace is separate from access to clinical data, and retention is short for debug tables.",
+    "followUps": [
+      "Which tokens are urgent to rotate when logs leak? — Refresh tokens, session cookies, and client secrets. An access token dies at expiry, but the log store still held a bearer credential and may hold the refresh token too.",
+      "What should an authentication failure log contain? — Exception type, status, route, and trace id. Not the header, the cookie, or the raw token.",
+      "Why is a telemetry processor still required if developers promise not to log headers? — The next debugging change will log the header collection. Redaction is the control that survives that change.",
+      "Who should be able to query production traces? — A small operations group, separate from broad clinical access, with retention that matches the classification of what might slip through."
+    ]
+  },
+  {
+    "id": "sec-034",
+    "topicId": "security",
+    "title": "Mutual TLS between internal services",
+    "prompt": "Describe how mutual TLS authenticates one internal service to another, what you check on the client certificate, and why a valid certificate is not the same as permission to read a patient chart.",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "mtls",
+      "certificates",
+      "service-to-service",
+      "zero-trust"
+    ],
+    "spokenAnswer": "Ordinary TLS proves the server to the client. Mutual TLS also proves the client to the server, because the client presents a certificate during the handshake. The service identity is the subject or the SAN on that certificate, mapped to a client id we assigned. I require the certificate, I require a chain that ends at our issuing CA, I check expiry and the client-auth extended key usage, and I reject anything whose SAN is not on the allowlist. I do not accept any client certificate the machine happens to trust.\n\nIn ASP.NET Core that is Kestrel requiring a client certificate, plus certificate authentication that builds a principal only after those checks. Revocation checking stays on for a regulated system, with a responder we actually monitor, so \"OCSP was slow\" does not become \"we turned revocation off.\" A valid certificate means this is the billing service. Authorization still decides whether the billing service may call this operation. It must not read clinical notes because the handshake succeeded. Mesh sidecars can terminate mutual TLS, and I only skip the app check if the threat model says the node and the mesh identity are enough.",
+    "explanation": "Mutual TLS removes the shared secret from service-to-service calls. There is no client secret to commit to git. The operational burden moves to certificate issuance and rotation. Short-lived certificates from an internal CA or a mesh are the point. A five-year certificate in a PFX file checked into a repo is a password with extra steps. I automate rotation and alert well before expiry, because an expired mesh certificate is an outage of everything at once.\n\nValidation has to be specific. Chain trust alone is weak if the same CA issues human and workload certificates, or if a developer cert can be presented to production. Pin the issuer, require the client authentication EKU, and allowlist SANs or a SPIFFE-style identity. Disable any callback that returns true for every certificate. That callback shows up in samples and accepts the entire world. On the client side, present the workload certificate and verify the server name as usual. Mutual TLS is not a reason to skip server authentication.\n\nAuthorization sits on top. The certificate authentication handler creates a principal with the service id as a claim. Policies require that id plus the operation. Network policy still limits which subnets can talk. I do not treat \"on the cluster network\" as authentication once the network holds more than one trust level.\n\nRevocation and time are the production sharp edges. If the API fails closed when the revocation responder times out, an OCSP outage becomes an API outage, which is the trade I want in a regulated environment only if the responder is highly available and the on-call playbook is real. Clocks have to be right, because certificate validity is also a time comparison. I test with a certificate from the wrong CA, an expired certificate, a SAN that is not allowed, and a correct certificate calling an operation its policy forbids.",
+    "followUps": [
+      "What does mutual TLS prove that a bearer token does not? — Possession of a private key the server can bind to a workload identity during the handshake, without a shared secret in config. You still authorize the operation.",
+      "Which certificate checks are mandatory? — Chain to our issuer, validity period, client-auth key usage, and an allowlisted subject or SAN. Trusting any certificate on the box is not a check.",
+      "How do you avoid an outage during rotation? — Issue the new certificate, deploy it, overlap the validity windows, and remove the old one only after callers have refreshed. Alert before expiry.",
+      "When is mesh-terminated mutual TLS enough? — When the threat model trusts the node and the mesh identity, and the app still receives a trustworthy caller identity. It is not enough if a pod on the node should not be able to impersonate the mesh."
+    ]
+  },
+  {
+    "id": "sec-035",
+    "topicId": "security",
+    "title": "An auditor asks who viewed the chart",
+    "prompt": "An auditor asks who viewed a specific patient chart last quarter, and the team only has web server access logs. What should an audit trail for a regulated API contain, and how do you keep it from becoming another clinical data leak?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "audit",
+      "compliance",
+      "logging",
+      "phi"
+    ],
+    "spokenAnswer": "Web server logs are not an audit trail. They often lack the application user, they rotate on a different schedule, and they are full of noise that operators can edit. For a regulated clinical API I want an append-only record of reads and writes of designated data: who, what they did, which record, when in UTC, the outcome, and the request id. The actor is the subject and tenant from the authenticated principal, plus the client application id. The clock is the server clock, not a timestamp the client posted.\n\nI would tell the auditor what we can reconstruct and what we cannot, and I would not backfill fake precision. Going forward, the chart read and the audit insert commit together, or the read fails. The audit store is not Application Insights. It does not contain the note body, the token, or a free-text diagnosis. People who can change clinical data cannot alter the audit. Corrections are new events.",
+    "explanation": "Clarify: Which regulation or contract is driving the request, whether reads count or only updates, the retention period, and whether last quarter's gap is already known. Identify the chart identifier and the time window without exporting the chart into the audit project channel.\n\nHypotheses: Only writes were instrumented. The read path was added later and skipped the audit helper. Logs contain the user id but retention is two weeks. A shared service account makes every access look like the same principal. Audit rows include the full document because it was convenient to serialize the entity.\n\nDiagnostics: Perform a test read in a non-production environment and see whether an audit row appears with actor, record id, action, time, and outcome. Inspect production retention and immutability settings on the audit store. Sample a real audit row's schema, not a dump of clinical tables, and look for tokens, note text, and raw query strings. Confirm whether the application identity used by the API can update or delete audit rows. Compare server time with NTP status so the timestamps you do have are meaningful.\n\nFix: Add an audit write on the read and update paths for designated records. Put it in the same transaction as the business write, or use an outbox that commits with the change, and fail the operation if the audit write fails. Reduce the payload to identifiers, action, outcome, tenant, actor, and request id. Lock the store down: append-only permissions, separate reader role for auditors, no delete for the application. Document the historical gap honestly in the audit response. Do not invent rows for last quarter.\n\nPrevention: New endpoints that touch designated records do not pass review without an audit call and a test that asserts the row. A permission test proves the API identity cannot update an audit event. Telemetry and audit stay separate so a debugging session does not become the system of record and does not receive clinical bodies. Retention matches the policy, and a clock alert fires if the host drifts.",
+    "followUps": [
+      "Why are load-balancer logs not enough for the auditor? — They rarely identify the application user, they are mutable by the platform team, and their retention rarely matches the clinical record schedule.",
+      "What belongs in the audit row, and what must stay out? — Actor, tenant, action, record id, time, outcome, and request id. Not the note text, the token, or a serialized copy of the chart.",
+      "How do you handle a failed audit insert on a write? — Fail the business operation or commit it through an outbox in the same transaction. A clinical change with no audit row is the gap the auditor found.",
+      "Who is allowed to correct a wrong audit entry? — Nobody, by editing. A new event records the correction. The application role has insert, not update or delete."
+    ]
+  },
+  {
+    "id": "sec-036",
+    "topicId": "security",
+    "title": "Parameterized SQL for a patient lookup",
+    "prompt": "Show a patient lookup that sends the id and the tenant as parameters, and explain why string concatenation is the defect even when you also validate that the id looks like a GUID.",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "sql",
+      "aspnet-core",
+      "injection",
+      "multi-tenant"
+    ],
+    "spokenAnswer": "The SQL text stays constant. The patient id and the tenant id travel as parameters, out of band from the statement. That is what a parameterized command does. The database compiles the statement and binds the values. It never treats the caller's data as extra SQL. Checking that a string matches a GUID shape is useful for a bad request, and it is not the injection control. The next parameter will be a name or a search box, and a format check will not save it.\n\nI still include the tenant predicate. Parameters do not add authorization by themselves. If I omit the tenant, I have a safe query that returns the wrong tenant's row. Entity Framework LINQ is parameterized when we use the predicate form. The hole opens when someone concatenates into `FromSqlRaw` or builds dynamic SQL inside a stored procedure. Table names cannot be parameters, so if a name must vary it comes from an allowlist we wrote, not from the request.",
+    "explanation": "Approach: Keep the SQL text fixed, bind `@id` and `@tenantId` as unique identifiers, and require both in the predicate. The sketch uses `Microsoft.Data.SqlClient`. The connection is passed in already opened, and the command is disposed with the reader. There is no interpolation in the SQL string.\n\nConcatenation is the defect because the database cannot tell where the statement ends and the data begins. A validator that checks GUID format on one input does not exist on the next input, and it teaches the team the wrong control. Parameters remain correct even when the value contains quotes, comments, or statement separators. I do not demonstrate those values in tests by building an exploit string. I test that the command's parameter collection contains the ids we passed and that a second tenant's row is not returned.\n\nEntity Framework Core parameterizes LINQ and the interpolated `FromSql` form that takes a formattable string. `FromSqlRaw` plus string concatenation does not. I review those call sites specifically. Stored procedures are not automatically safe if the procedure concatenates its inputs into dynamic SQL. The safe procedure uses `sp_executesql` with parameters, or it does not build SQL at all.\n\nAuthorization stays in front of this method. The caller has already been authenticated, and the tenant id comes from the principal, not from the body. The method still filters by tenant so a mistaken caller cannot fetch across tenants. Least privilege on the database user means this API account can select these columns and cannot alter schema, so a mistake in a future statement has a smaller blast radius. I do not log the command with the parameter values if those values are identifiers we classified as sensitive in combination with the query text.",
+    "codeLanguage": "csharp",
+    "code": "public static async Task<PatientSummary?> FindAsync(\n    SqlConnection connection,\n    Guid patientId,\n    Guid tenantId,\n    CancellationToken cancellationToken)\n{\n    const string sql = \"\"\"\n        SELECT Id, DisplayName\n        FROM dbo.Patient\n        WHERE Id = @id AND TenantId = @tenantId\n        \"\"\";\n\n    await using var command = new SqlCommand(sql, connection);\n    command.Parameters.Add(\"@id\", SqlDbType.UniqueIdentifier).Value = patientId;\n    command.Parameters.Add(\"@tenantId\", SqlDbType.UniqueIdentifier).Value = tenantId;\n\n    await using var reader = await command.ExecuteReaderAsync(cancellationToken);\n    if (!await reader.ReadAsync(cancellationToken))\n        return null;\n\n    return new PatientSummary(reader.GetGuid(0), reader.GetString(1));\n}",
+    "followUps": [
+      "Why is a GUID format check not the injection control? — It only constrains one field today. Parameters keep data out of the SQL text for every field, including the free-text one someone adds next sprint.",
+      "When is Entity Framework still unsafe? — When SQL is built with string concatenation and passed to FromSqlRaw, or when a stored procedure concatenates its inputs into dynamic SQL.",
+      "Can you parameterize a table name? — No. If an identifier must vary, map it from an allowlist in code. Never paste a request value into that position.",
+      "Do parameters replace the tenant authorization check? — No. They make the query safe to execute. The tenant predicate and the authorization policy are what make it the right row."
+    ]
+  },
+  {
+    "id": "sec-037",
+    "topicId": "security",
+    "title": "Antiforgery tokens on cookie APIs",
+    "prompt": "Show how you issue and validate antiforgery tokens for a same-origin single-page app that uses cookie authentication, and explain why the session cookie and the antiforgery cookie are different.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "csrf",
+      "antiforgery",
+      "cookies",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "Cookie authentication means the browser will attach the session on a cross-site request if SameSite allows it. An antiforgery token is a second value the browser will not attach automatically. The ASP.NET Core pattern keeps the antiforgery cookie HttpOnly and hands the request token to our SPA from a same-origin endpoint. The SPA sends that token back in a header on POST, PUT, PATCH, and DELETE. The server checks that the header and the cookie were issued together.\n\nA site on another origin cannot read the token, because of the same-origin policy, so it cannot set the header. I do not mark the session cookie as readable by script, and I do not open CORS so some other origin can call the token endpoint and read the response. MVC actions can use the validate-antiforgery attributes. Minimal APIs need an endpoint filter because they do not validate automatically. GET requests do not change state, so they do not get a pass to skip the model just because they are GET.",
+    "explanation": "Approach: Configure antiforgery with an explicit header name and a host-only Secure cookie, expose the request token only on a same-origin GET, and validate it in an endpoint filter for unsafe methods. The session cookie and the antiforgery cookie solve different problems. The session cookie is the credential. HttpOnly on it stops script from copying the session. The antiforgery token is a proof that script running on our origin, or our own page, chose to make the call. The framework's cookie can stay HttpOnly because the SPA receives the request token in a JSON body from `GetAndStoreTokens`, not by reading `document.cookie`.\n\nThat issuance endpoint must be same-origin and must not be readable cross-origin. A CORS policy that reflects origins and allows credentials would let another site fetch the token. I do not add that policy. SameSite on the session cookie remains Lax or Strict. Antiforgery is the second layer, not a reason to set SameSite to None.\n\nThe filter skips safe methods and calls `ValidateRequestAsync` otherwise. A failure throws and becomes a 400, which I prefer over running the action. MVC's `[ValidateAntiForgeryToken]` and `[AutoValidateAntiforgeryToken]` are the same check for controllers. I add the filter globally for the API group so a new POST is covered.\n\nTests: a same-origin POST with the header succeeds, a POST without the header fails, and a test client that only has the session cookie and no header fails. I do not disable antiforgery in integration tests with a blanket filter removal. The test asks the issuance endpoint and echoes the token, which is what the SPA does.",
+    "codeLanguage": "csharp",
+    "code": "builder.Services.AddAntiforgery(options =>\n{\n    options.HeaderName = \"X-CSRF-TOKEN\";\n    options.Cookie.Name = \"__Host-csrf\";\n    options.Cookie.Path = \"/\";\n    options.Cookie.HttpOnly = true;\n    options.Cookie.SecurePolicy = CookieSecurePolicy.Always;\n    options.Cookie.SameSite = SameSiteMode.Strict;\n});\n\napp.MapGet(\"/antiforgery\", (IAntiforgery antiforgery, HttpContext http) =>\n{\n    var tokens = antiforgery.GetAndStoreTokens(http);\n    return Results.Json(new { token = tokens.RequestToken });\n}).RequireAuthorization();\n\npublic sealed class AntiforgeryFilter : IEndpointFilter\n{\n    public async ValueTask<object?> InvokeAsync(\n        EndpointFilterInvocationContext context,\n        EndpointFilterDelegate next)\n    {\n        var http = context.HttpContext;\n        if (HttpMethods.IsPost(http.Request.Method) ||\n            HttpMethods.IsPut(http.Request.Method) ||\n            HttpMethods.IsPatch(http.Request.Method) ||\n            HttpMethods.IsDelete(http.Request.Method))\n        {\n            var antiforgery = http.RequestServices.GetRequiredService<IAntiforgery>();\n            await antiforgery.ValidateRequestAsync(http);\n        }\n        return await next(context);\n    }\n}",
+    "followUps": [
+      "Why is the session cookie not the antiforgery token? — The browser attaches the session cookie by itself. The antiforgery header is something another site cannot read and therefore cannot send.",
+      "Does the SPA need to read the antiforgery cookie from script? — No, not in this pattern. A same-origin response returns the request token, and the antiforgery cookie can stay HttpOnly.",
+      "Which methods does the filter validate? — POST, PUT, PATCH, and DELETE. Safe methods are excluded, and they must not be used to change data.",
+      "What CORS mistake undoes the control? — Allowing another origin to read credentialed responses from the token endpoint. That origin could then copy the token it was never supposed to see."
+    ]
+  },
+  {
+    "id": "sec-038",
+    "topicId": "security",
+    "title": "Handler that authorizes one patient",
+    "prompt": "Write a resource-based authorization handler that allows a clinician to open a patient only when the tenant matches and the clinician is assigned, and show how the application service invokes it.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "authorization",
+      "resource-based",
+      "idor",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "The policy named OpenChart has a requirement the handler understands only when a Patient instance is the resource. The handler compares the tenant claim with the row's tenant, then checks that the caller's object id is in the assigned clinician list. If both match, it calls Succeed. If they do not, it simply returns. I do not call Fail, so I do not short-circuit some other handler we might add for break-glass.\n\nThe application service loads the patient by id and tenant, then calls `IAuthorizationService.AuthorizeAsync` with the user, the patient, and the policy name. A missing row and a failed authorization both become a not-found result for the caller. The denial is still audited with the actor and the id. The controller never sees a patient DTO from the client and decides access from it. The client does not get to post `assigned: true`.",
+    "explanation": "Approach: Separate the object decision from the endpoint policy that only checks scope. The handler in the sketch receives the Patient the service loaded from the database. It uses `tid` and `oid` from the validated principal. Those claims are short names because JWT claim mapping is off. A role of Clinician is not enough, and the handler does not look for one as a substitute for assignment.\n\nThe service loads with the tenant predicate already applied, then authorizes the instance. Loading by id alone would pull another tenant's row into memory. Even if the handler later denied it, that is a worse design, and a bug in the handler would be an exposure. If the load returns null, we audit a denial when the id was well formed and return not found. If authorization fails, we audit and return the same not found. The HTTP layer therefore does not confirm whether the id exists.\n\nRegistration is a singleton handler and a policy that adds `PatientAccessRequirement`. The handler must be registered. A policy with a requirement and no handler fails closed, which is safe, and it also fails every legitimate user, which is an outage. I integration-test both the assigned clinician and the same-tenant unassigned clinician.\n\nBreak-glass, if we have it, is a second handler on a different requirement that checks an explicit grant and writes a louder audit event. It is not a claim the SPA can set. I keep the patient type in the handler generic so a Document resource cannot accidentally satisfy a Patient requirement. Tests construct the entity in memory. They do not need a live token service.",
+    "codeLanguage": "csharp",
+    "code": "public sealed class PatientAccessRequirement : IAuthorizationRequirement;\n\npublic sealed class PatientAccessHandler\n    : AuthorizationHandler<PatientAccessRequirement, Patient>\n{\n    protected override Task HandleRequirementAsync(\n        AuthorizationHandlerContext context,\n        PatientAccessRequirement requirement,\n        Patient resource)\n    {\n        var tenant = context.User.FindFirst(\"tid\")?.Value;\n        var clinician = context.User.FindFirst(\"oid\")?.Value;\n        var sameTenant = string.Equals(tenant, resource.TenantId, StringComparison.Ordinal);\n        var assigned = clinician is not null && resource.AssignedClinicianIds.Contains(clinician);\n        if (sameTenant && assigned)\n            context.Succeed(requirement);\n        return Task.CompletedTask;\n    }\n}\n\n// In the application service, after loading by id and tenant:\nvar allowed = await authorization.AuthorizeAsync(user, patient, \"OpenChart\");\nif (!allowed.Succeeded)\n    return PatientResult.NotFound();",
+    "followUps": [
+      "Why load by tenant before the handler runs? — So another tenant's row is never read into the service as a candidate. The handler is the relationship check, not the only barrier.",
+      "Why not call context.Fail when the clinician is unassigned? — Fail blocks every handler. Returning without Succeed lets a dedicated break-glass handler remain possible, and the requirement still fails if nobody succeeds.",
+      "What does the caller receive when authorization fails? — The same not-found result as a missing row. The audit log records the denial with the actor and the identifier.",
+      "What would make this handler unsafe even if the code looks right? — Trusting a Patient object the client posted, or reading oid from a header instead of the validated principal."
+    ]
+  },
+  {
+    "id": "sec-039",
+    "topicId": "security",
+    "title": "A screenshot included a live access token",
+    "prompt": "A support ticket includes a screenshot of browser developer tools with a live Authorization header. What do you revoke, what can you not revoke, and what storage change stops the next screenshot from being a durable session?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "tokens",
+      "incident-response",
+      "bff",
+      "revocation"
+    ],
+    "spokenAnswer": "I assume the token is compromised, because the ticket system now has a copy and so does anyone the ticket was forwarded to. I identify whether the image shows an access token or a refresh token. I can revoke a refresh token and the identity-provider session immediately, and I do that for the user in the screenshot. I cannot silently unsign a stateless access token. If it is an access token, the residual risk lasts until expiry unless we have a denylist or continuous access evaluation. I record the expiry and I block the session server-side for anything longer lived.\n\nI remove the image from the ticket, restrict the ticket, and tell support to stop pasting tokens. The design change is the backend-for-frontend: the browser holds an HttpOnly cookie, and developer tools do not show a bearer token that can be replayed from another machine. If the SPA must hold an access token, it lives in memory only, with a short lifetime, and the refresh token is never in a place a screenshot of local storage can capture.",
+    "explanation": "Clarify: Is the value an access token, a refresh token, or a cookie? What is the expiry, which user and tenant, which ticket system copied it, and who has viewed the ticket? Confirm whether production data was accessed with it after the screenshot time. Do not paste the token into a new chat to \"check it.\"\n\nHypotheses: The SPA stores tokens in local storage and someone opened the application panel. A bearer token is only in memory but the Network panel was visible and the access token lifetime is long. A backend logged the header into a UI that support captured. The same screenshot also shows a refresh token or a session cookie, which is the durable credential.\n\nDiagnostics: Decode nothing in the ticket thread. Use the identity provider's sign-in log and the API audit log, filtered by the user and the time window, to see later activity. Check token lifetimes in configuration. Check where the SPA persists tokens. Identify whether continuous access evaluation or a denylist is actually deployed, because the runbook should not assume a control we turned off.\n\nFix: Revoke refresh tokens and sessions for that user at the identity provider. If the access token is long-lived or grants a privileged scope, add its identifier to the denylist or rely on continuous access evaluation, and shorten the configured lifetime after the incident. Remove the screenshot, rotate any other secret visible in it, and force a fresh sign-in. If audit shows the token was used from an unexpected network after the ticket was filed, treat that as confirmed misuse and follow the incident process.\n\nPrevention: First-party web apps use a backend-for-frontend so support cannot screenshot a replayable bearer token. Access tokens last minutes. Refresh tokens rotate and are stored server-side. The support UI masks Authorization headers. Ticket tooling strips known credential patterns. A runbook states what we can revoke now and what lives until expiry, so the first hour is not a design meeting.",
+    "followUps": [
+      "What can you revoke immediately, and what remains valid? — Refresh tokens and the identity-provider session can be revoked now. A stateless access token remains valid until expiry unless a denylist or continuous access evaluation is in place.",
+      "Why is a refresh token in the same screenshot worse? — It mints new access tokens after you think the incident is over. Revoke the family, not only the access token you can see.",
+      "What storage change removes this class of screenshot? — A backend-for-frontend with an HttpOnly session cookie. Developer tools then do not contain a bearer token that works from another machine.",
+      "What should support do instead of attaching the header? — Capture the trace id, the time, and the status code. Credential values are never evidence that needs to be stored in the ticket."
+    ]
+  },
+  {
+    "id": "sec-040",
+    "topicId": "security",
+    "title": "Half the nodes reject every auth cookie",
+    "prompt": "After you scaled the backend-for-frontend from one instance to four, some requests stay signed in and others bounce the same browser back to login. How do you diagnose the data-protection key ring and rotate keys without killing every session?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "data-protection",
+      "cookies",
+      "key-rotation",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "The authentication cookie is encrypted with ASP.NET Core data protection. If each new instance generates its own key ring, a cookie written by instance A will not decrypt on instance B, and the user looks randomly anonymous behind the load balancer. I would confirm that by sending the same cookie to each instance and comparing the data-protection application name and key repository. The fix is one shared key ring, usually a blob or Redis store protected by a managed identity, and the same application name on every instance.\n\nRotation should create a new key for encryption and keep the old keys for decryption until the longest cookie has expired. Deleting the old key on the day you rotate signs everybody out, which is an outage, not a security improvement. I also treat the key ring as a secret. A ring checked into git is the same incident as a password in git.",
+    "explanation": "Clarify: Did this start at the scale-out, do failures stick to particular instances, and are antiforgery tokens failing as well as the session cookie? Both features use data protection. Confirm whether a slot swap or a new region came online with an empty key store.\n\nHypotheses: Each instance uses the default ephemeral or local-disk key ring. The application name differs per slot, so keys do not match even though the store is shared. The shared blob is not readable by the new instance's managed identity. A deploy deleted old keys. The load balancer is not the cause. Clock skew can also make a new key \"not yet valid,\" which looks similar.\n\nDiagnostics: Check data-protection logs for an unprotect failure on the authentication cookie. Compare `ApplicationName` and the configured key repository on each instance. Read the key ring metadata in the shared store and see whether more than one active key exists and which instance wrote it. Reproduce with one cookie against each instance's health or whoami endpoint. Do not log the cookie value while you do this.\n\nFix: Point every instance at the same persistent repository and the same application name. Grant the workload identity access to that store and to nothing else in it. Leave existing keys in place so current cookies still decrypt. If the ring was exposed, rotate by adding a new key, re-encrypt new tickets with it, and retire the old key only after cookie lifetime, then treat the exposure as a secret incident. Drain users only if the old key is known to be stolen and the business accepts a global sign-out.\n\nPrevention: The key repository is part of environment setup, not an afterthought at the second instance. A smoke test after scale-out signs in once and calls through the load balancer many times. Alerts fire on unprotect failures. Keys are not in the repository or in a container image. Document the retention of old keys so a cleanup job does not delete them early.",
+    "followUps": [
+      "Why does the same cookie work on only some instances? — Each instance that does not share the key ring can only decrypt tickets it encrypted itself. The load balancer makes that look random.",
+      "How do you rotate without a global logout? — Activate a new key for encryption and keep the previous keys for decryption until cookies issued under them have expired.",
+      "What else breaks when the key ring is wrong? — Antiforgery tokens and anything else protected by the data-protection API, not only the authentication cookie.",
+      "Where should the key ring live? — In a store all instances can read, such as blob storage or Redis, accessed with a managed identity. Not in the git repo and not only on local disk."
+    ]
+  },
+  {
+    "id": "sec-041",
+    "topicId": "security",
+    "title": "Allow only known HTTPS webhook hosts",
+    "prompt": "Write a check that accepts a webhook URL only when it is https, has no user info, uses port 443, and names a host on an allowlist, and say what you still must verify after DNS resolution.",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "ssrf",
+      "webhooks",
+      "validation",
+      "aspnet-core"
+    ],
+    "spokenAnswer": "The first gate is syntactic and boring on purpose. The value has to parse as an absolute URI, the scheme has to be https, there must be no user info, the port has to be 443, and the host must be in an allowlist we control. I compare the host as the IDN host so a lookalike encoding does not slip past a string compare. If any check fails, we do not call `HttpClient`.\n\nThat is not the whole control. After DNS resolution I refuse addresses that are loopback, private, link-local, or otherwise non-routable, and I run the same check on every redirect. A name on the allowlist can still be pointed at an internal address if we do not look at the address we are about to open. The allowlist is the product decision. The address check is what stops a name we trusted from being retargeted.",
+    "explanation": "Approach: Reject anything that is not an absolute https URL on port 443 with a host in the caller-supplied allowlist, and reject URLs that embed user info. The method returns false for garbage input instead of throwing, so the caller can fail the request without making `Uri` exceptions part of the contract. It does not open a socket. Fetching is a separate step that is only reachable after this method and the address check both pass.\n\nThe allowlist is the main control because a denylist of internal hostnames is always incomplete. I still classify resolved addresses. Loopback, the RFC 1918 private ranges, and link-local addresses, including the cloud metadata range in link-local space, are not acceptable destinations for a customer webhook. IPv6 link-local and unique-local ranges belong in the same reject list. I check the address after DNS, not the hostname string alone, and I disable automatic redirects unless each next hop passes the same function.\n\nIP literals are rejected by the allowlist unless we deliberately listed one, which we should not for a webhook feature. I do not perform a DNS lookup inside this pure function. The lookup has to use a resolver and a short timeout, and it has to be tested with a name that points at a reserved address in a fake resolver. The production `HttpClient` is created only from the typed webhook client, so a new feature cannot skip the helper by calling `GetStringAsync` on a raw string.\n\nIf the check fails I return a generic client error. I do not include the resolved internal address in the response body. Logs record that a destination was rejected and the allowlist name that was attempted, not a full internal response.",
+    "codeLanguage": "csharp",
+    "code": "public static bool IsAllowedWebhookTarget(string candidate, IReadOnlySet<string> allowedHosts)\n{\n    if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))\n        return false;\n    if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))\n        return false;\n    if (uri.UserInfo.Length > 0)\n        return false;\n    if (uri.Port != 443)\n        return false;\n    if (string.IsNullOrEmpty(uri.IdnHost) || !allowedHosts.Contains(uri.IdnHost))\n        return false;\n    return true;\n}",
+    "followUps": [
+      "Why is an allowlist safer than blocking a few internal names? — Internal destinations can be named in too many ways. The set of hosts you intend to call is small enough to review.",
+      "What do you check after DNS that this function cannot see? — The resolved address. Reject loopback, private ranges, and link-local addresses, then repeat the check on every redirect.",
+      "Why forbid user info in the URL? — It is a way to smuggle a confusing authority past a casual host check, and webhook calls do not need embedded credentials in the URL.",
+      "What do you return to the caller when the URL is rejected? — A generic client error. Do not echo a resolved internal address or an internal response body."
+    ]
+  },
+  {
+    "id": "sec-042",
+    "topicId": "security",
+    "title": "A disabled user still called the API",
+    "prompt": "Human resources disabled a user at 2pm and the API accepted that user's access token at 2:40pm. How do you explain the residual window, contain this account, and change the design so privileged calls stop when the account stops?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "revocation",
+      "jwt",
+      "entra-id",
+      "incident-response"
+    ],
+    "spokenAnswer": "Disabling the account stops new sign-ins and should stop new refresh tokens. It does not unsign an access token we already issued, and a JWT API that only checks the signature will keep accepting it until expiry. Forty minutes later is inside a one-hour token, so this can be the design working as written and still be unacceptable for prescribing or export.\n\nI contain the account by revoking refresh tokens and sessions in Entra, confirming the user is disabled, and checking the audit log for calls after 2pm. If the token grants a privileged scope, I want a live user-status check or continuous access evaluation on those routes so the next call fails even though the signature is still good. I then shorten access-token lifetime for the application. I do not tell HR that disablement is instant unless we have built and tested that check.",
+    "explanation": "Clarify: What is the configured access-token lifetime, was the 2:40pm call a read or a privileged write, did it come from our audit log, and is continuous access evaluation enabled? Confirm whether the refresh token was revoked at 2pm or only the account flag was flipped. Identify the client application, because a daemon using client credentials is not this user and will not stop when the user is disabled.\n\nHypotheses: The API validates the JWT locally and never calls back to Entra or to a user store. The access token lifetime is sixty minutes. Refresh revocation did happen, so this is the residual access token, not a new login. A long-lived personal access key bypasses Entra entirely. The call was an app-only token that people are misreading as the user.\n\nDiagnostics: Read `exp`, `iat`, and the app id from a token you can inspect in a test tenant, not by pasting the production token into a chat. Compare with the audit row at 2:40pm: subject, application id, route, and outcome. Check Entra sign-in logs for a new refresh after disablement. Check whether privileged routes call a user-enabled lookup. Confirm the runbook that HR follows, because if it only sets a flag in our database and does not disable the Entra account, the identity provider will keep issuing tokens.\n\nFix: Disable the Entra account, revoke refresh tokens and sessions, and add the user to a server-side disabled set that privileged handlers check. If the 2:40pm call changed data, review that change with the clinical owner and preserve the audit row. Reduce access-token lifetime to the window security actually accepts. Turn on continuous access evaluation where the platform supports it, and test disablement end to end.\n\nPrevention: The threat model states the residual window in minutes. Privileged operations re-check user status. A test disables a fixture user and calls a privileged route with a not-yet-expired token and expects failure. HR's process disables the identity provider account, not only a profile row in our database. Daemon identities are reviewed separately so nobody expects a user disablement to stop a job.",
+    "followUps": [
+      "Why did a disabled account still authenticate? — The access token was signed before disablement and the API is not consulting a revocation signal. Signature checks do not see the directory flag.",
+      "What should HR disable so new tokens stop? — The Entra account, plus refresh tokens and active sessions. A flag only in our profile table does nothing if we never read it.",
+      "Which routes should refuse the leftover token immediately? — Privileged ones: prescribing, export, break-glass, and administration. They re-check that the user is enabled or honor continuous access evaluation.",
+      "How do you keep a daemon from being mistaken for this user? — Separate policies and audit fields for app-only tokens. Disabling a human does not revoke an application identity, and it should not be expected to."
+    ]
+  }
+]

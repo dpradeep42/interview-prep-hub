@@ -1,0 +1,1126 @@
+[
+  {
+    "id": "db-001",
+    "topicId": "databases",
+    "order": 1,
+    "title": "Clustered and nonclustered indexes",
+    "prompt": "What is the difference between a clustered index and a nonclustered index in SQL Server, and how should you choose the clustering key?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "clustered-index",
+      "nonclustered-index"
+    ],
+    "spokenAnswer": "A clustered index is the table. Its leaf pages are the data rows, sorted by the clustering key, so a table can have only one. A nonclustered index is a separate b-tree: the leaf stores the index keys, any included columns, and a locator back to the row. That locator is the clustering key, or a RID if the table is a heap. I want the clustered key to be unique, narrow, static, and ever-increasing. An identity or a sequence fits. A random GUID does not: it splits pages across the leaf and gets copied into every nonclustered index. If the business needs a GUID, I keep it as a nonclustered unique key and cluster on a sequential surrogate. If I do not declare the clustered key unique, SQL Server adds a four-byte uniquifier anyway.",
+    "explanation": "The leaf of a clustered index is the row. Everything else in the table is built around that order. Range scans on the clustering key become sequential page reads, and singleton lookups by that key are a single b-tree descent. A heap has no order. SQL Server finds rows through IAM pages, and every nonclustered index points at a RID, which is file, page, and slot. Adding a clustered index later rewrites those locators, so heaps are a poor default for tables that will grow nonclustered indexes.\n\nThe clustering key is repeated in every nonclustered leaf. A 16-byte random uniqueidentifier plus a uniquifier makes every secondary index wider, lowers page density, and costs buffer-pool memory. Random inserts also split full pages in the middle of the leaf, which is where fragmentation and PAGELATCH contention on hot split points come from. An ever-increasing identity or sequence appends to the end. That can create last-page latch contention under extreme insert rates, but it is the right trade for most OLTP tables.\n\nUniqueness matters. If the key is not unique, SQL Server silently adds a uniquifier so each row still has a stable locator. Declaring the key unique makes that cost visible and keeps joins and foreign keys honest. The key should also be static: if it changes, every nonclustered index and every foreign key that references it has to be updated. Natural keys that users edit fail that test.\n\nA nonclustered index does not contain the whole row unless you design it to. A seek there plus a lookup back to the clustered index is two structures. That is the right shape for a selective query and the wrong shape for a query that returns most of the table. Choosing the clustered key and choosing the nonclustered keys are separate decisions, and the first one constrains the second.",
+    "followUps": [
+      "Does a nonclustered index store the clustered key? — Yes. The row locator is the clustering key, so a wide clustered key is copied into every nonclustered leaf.",
+      "What is a heap? — A table with no clustered index. Nonclustered indexes point at a RID, and forwarded records appear when a row grows past its page.",
+      "Where should a random GUID live? — As a nonclustered unique key. Cluster on a sequential identity or sequence if the table is large and inserted into constantly."
+    ]
+  },
+  {
+    "id": "db-002",
+    "topicId": "databases",
+    "order": 2,
+    "title": "Index seek versus index scan",
+    "prompt": "When does SQL Server choose an index seek instead of an index scan, and why is a scan not automatically a bad plan?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "seek",
+      "scan"
+    ],
+    "spokenAnswer": "A seek walks the b-tree from the root to the first leaf key that qualifies, then reads only that range. A scan reads every leaf page of that index or the heap. The optimizer picks a seek when a SARGable predicate matches a left-based prefix of an index and the estimated number of rows makes the seek cheaper than reading a wider structure. A scan is not a failure. If the predicate matches a large fraction of a table, a scan of a narrow covering index can be cheaper than a seek plus thousands of random key lookups. I judge the plan by logical reads, actual rows, and whether the predicate can use the index, not by the operator name. SELECT * with no useful filter will scan, and adding an index will not change that.",
+    "explanation": "Seek and scan are access methods, not grades. A seek has a startup cost of walking the non-leaf levels, then a range cost proportional to the qualifying leaf pages. A scan's cost is proportional to the whole leaf. When the range is a few percent of a well-ordered index, the seek wins. When the range is most of the index, the scan wins because a sequential read of leaf pages is cheaper than a random walk that visits them anyway.\n\nThe comparison also depends on which index is scanned. A clustered scan reads the full row width. A scan of a narrow nonclustered index that already covers the query can beat a clustered seek that looks selective on paper but still fetches wide rows. Key lookups change the math again: a nonclustered seek of 50,000 keys followed by 50,000 random lookups into the clustered index is often worse than one clustered scan.\n\nThe optimizer decides from estimates. A stale histogram can turn a seek that should have been a scan into a nested-loop lookup disaster, or the reverse. That is why an actual execution plan, with actual rows next to estimated rows, matters more than the presence of a Seek operator. Residual predicates are another trap. SQL Server can seek a prefix and then apply a non-SARGable filter to each row in that range. The plan still says Seek while most of the range is thrown away.\n\nOn the interviewing side I say what I would do: confirm the predicate matches the index key order, read the actual row counts, and only then decide whether the index is wrong or the scan is the honest plan for that selectivity.",
+    "followUps": [
+      "Can a nonclustered scan be better than a clustered seek? — Yes, when the nonclustered leaf is narrow and covers the query, and the seek would still touch most of the rows.",
+      "What is a residual predicate? — A filter applied after an index range is found. The plan says Seek, but many of those rows fail the extra predicate.",
+      "Does SELECT * encourage seeks? — No. It usually forces lookups or a clustered scan because the index cannot cover every column."
+    ]
+  },
+  {
+    "id": "db-003",
+    "topicId": "databases",
+    "order": 3,
+    "title": "nvarchar versus varchar",
+    "prompt": "When should a SQL Server column be nvarchar instead of varchar, and what goes wrong if a .NET app mixes the two?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "data-types",
+      "nvarchar",
+      "varchar",
+      "entity-framework"
+    ],
+    "spokenAnswer": "nvarchar stores Unicode as UTF-16, two bytes per character for the basic plane. varchar stores a code-page encoding, one byte per character for typical Latin collations. I use nvarchar for names, addresses, notes, and anything a user typed, because a .NET string is Unicode and a future locale should not corrupt data. I use varchar for codes, tokens, and ASCII identifiers that the domain guarantees will stay in that set. The cost of nvarchar everywhere is wider indexes, fewer rows per page, and more memory. The cost of varchar for user text is silent data loss. EF Core sends string parameters as nvarchar by default. If the column is varchar, the plan often converts the column, the index seek disappears, and a simple lookup scans. I align the column type and the parameter type instead of sprinkling casts through the queries.",
+    "explanation": "Length is declared in characters for both, but the ceilings differ: varchar stops at 8,000 characters and nvarchar at 4,000, and past that you are in the (max) LOB types. A nonclustered key is limited to 1,700 bytes on current SQL Server. An nvarchar(200) key can blow that budget once it is combined with the clustering key, and even when it fits it halves the fanout of the b-tree compared with a varchar of the same character length for Latin text.\n\nCollation still applies. It controls comparison, not whether the column can store a character outside the code page. A varchar column under a non-Unicode collation cannot store every character a browser will submit. The insert may succeed with a replacement character, which is worse than a hard error because the corruption is quiet.\n\nThe .NET interaction is the production bug. SqlClient maps System.String to nvarchar. Comparing that parameter to a varchar column invokes data-type precedence: nvarchar is higher, so SQL Server converts the column to nvarchar for the comparison. The predicate is no longer a naked column, the seek cannot be used, and CPU goes into converting every row. You see CONVERT_IMPLICIT in the plan, on the column side, not the parameter side. Fixing it by changing the column to nvarchar is right when the data is Unicode. Fixing it by typing the parameter as varchar is right when the column is intentionally ASCII, for example an account code. Casting the column in the query is the wrong fix because it preserves the scan.\n\nIndex design follows the type. Do not put nvarchar(max) in a key. If a large note must be retrieved with a seek, leave it off the hot index or accept the lookup, and keep the key on the narrow identifier you actually filter by.",
+    "followUps": [
+      "Why does EF Core often scan a varchar column? — It sends nvarchar parameters, precedence converts the column, and the seek predicate is no longer SARGable.",
+      "Is nvarchar(max) valid as an index key? — No. LOB types are not index keys. Even a long nvarchar(n) can exceed the 1,700-byte key limit.",
+      "When is varchar the better column? — Codes and tokens that are defined as ASCII. User-facing text should be nvarchar so a later locale does not corrupt it."
+    ]
+  },
+  {
+    "id": "db-004",
+    "topicId": "databases",
+    "order": 4,
+    "title": "Identity columns and sequences",
+    "prompt": "How do SQL Server identity columns differ from sequences, and how does that compare with the way Oracle has always issued keys?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "oracle",
+      "identity",
+      "sequence",
+      "entity-framework"
+    ],
+    "spokenAnswer": "An identity property is tied to one table. SQL Server hands out the next value on insert, and you can read it back with SCOPE_IDENTITY or the OUTPUT clause. A sequence is a standalone object. Any statement can call NEXT VALUE FOR, several tables can share one sequence, and you can cache, restart, and alter the increment without rewriting the table. Both skip values. A rollback does not return the number, and a restart can drop a cached block. I never use either for a gapless invoice number. Oracle has used sequences for this for decades. An Oracle 12c identity column is a sequence underneath, so a team coming from Oracle should expect gaps and should not expect the number to participate in the transaction. In EF Core I use identity for the simple surrogate and a sequence or HiLo when the application needs the key before the insert round trip.",
+    "explanation": "Identity looks simpler and is the right default for a single-table surrogate. The limits show up quickly. Only one identity column exists per table. You cannot fetch the next value without an insert, aside from the reseed tricks people should not use. IDENTITY_INSERT lets a session write explicit values and is a migration tool, not an application pattern. SQL Server 2012 introduced an identity cache, typically a thousand values for int and ten thousand for bigint, which can vanish on an unplanned restart. Trace flag 272 disables that cache. People meet this as a sudden jump in order numbers after a failover and wrongly treat it as corruption.\n\nA sequence makes the cache explicit: CREATE SEQUENCE ... CACHE 50. NEXT VALUE FOR can appear in a default constraint, so inserts still look normal, or the application can reserve a value before it inserts. Sharing one sequence across a table-per-type hierarchy avoids key collisions. ALTER SEQUENCE is metadata. Changing an identity seed is a table change. Sequences still gap on rollback and on crash when the cache is lost. That matches Oracle. Oracle sequences are not transactional, NEXTVAL never rolls back, and CACHE does the same skip-on-restart behavior DBAs have lived with for years. Oracle identity columns, added in 12c, compile down to a sequence, so they do not give you a stricter contract than SQL Server identity.\n\nGapless numbers are a different product. They require serializing the allocation, usually a single row with an exclusive lock held until commit. That row becomes a bottleneck. I say that out loud in an interview so nobody thinks a sequence option will invent gapless behavior.\n\nEF Core maps an identity column with UseIdentityColumn and a sequence with UseSequence. HiLo, UseHiLo, takes a block from a sequence and assigns keys in memory, which avoids a round trip per insert and still produces gaps. The database remains the authority for uniqueness through a primary key, not through the hope that the cache never skips.",
+    "followUps": [
+      "Does a rolled-back insert reuse an identity value? — No. SQL Server consumes the identity or sequence value even when the transaction rolls back.",
+      "How does Oracle identity relate to a sequence? — From 12c an identity column is backed by a sequence, so gaps and cache loss match the sequence you already know.",
+      "When would EF use HiLo? — When the app needs the key before SaveChanges and you want one sequence round trip per block instead of one per insert."
+    ]
+  },
+  {
+    "id": "db-005",
+    "topicId": "databases",
+    "order": 5,
+    "title": "SQL Server lock modes",
+    "prompt": "Which lock modes does SQL Server take for a typical read and a typical update, and what are intent and schema locks for?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "locking",
+      "lock-modes",
+      "concurrency"
+    ],
+    "spokenAnswer": "A locking read takes shared locks, mode S. Many readers can share a row, and a writer cannot modify it until those shared locks release. An update starts by taking update locks, mode U, while it finds the rows, then converts them to exclusive locks, mode X, to change the data. Exclusive locks are held until the transaction commits, even under read committed. Intent locks live on the page and the object: IS, IX, IU, and the mixed modes. They tell another session that something lower down is already locked, so a table lock does not have to inspect every row. Schema stability, Sch-S, is what ordinary queries take so a table is not dropped under them. Schema modification, Sch-M, is the exclusive DDL lock. I also watch for range locks under serializable, because those are what block phantom inserts.",
+    "explanation": "Shared, update, and exclusive are the modes you see in blocking chains. Shared locks are compatible with other shared locks and incompatible with exclusive locks. Under locking read committed, SQL Server releases the shared lock after it has read the row, which is why a second read in the same transaction can see different data. Under repeatable read and serializable, shared locks are held to the end of the transaction.\n\nUpdate locks exist to stop a conversion deadlock. If two sessions both held S on a row and both tried to convert to X, neither could proceed. A single U lock is compatible with S but not with another U, so only one writer is lined up to convert. Exclusive locks are the write. They block readers who need S, and they block other writers. RCSI changes the reader side: readers stop taking S and read a version instead. Writers still take U and X. That is why RCSI removes read-versus-write blocking and does not remove write-versus-write blocking.\n\nIntent locks are a hierarchy optimization. An IX on the table means some lower resource is exclusive. A session that wants a full table S lock sees the IX and waits, without walking every row. You rarely tune intent locks directly. You see them in sys.dm_tran_locks and you should not mistake an IX on the object for a full exclusive table lock. The object lock mode X, or X after escalation, is the one that blocks everyone.\n\nSchema locks sit beside data locks. Sch-S is compatible with almost everything except Sch-M. NOLOCK still takes Sch-S. Sch-M is incompatible with every other lock, including Sch-S, so a schema change waits for running queries and then every new query waits behind that schema change. Range locks, RangeS-S and RangeX-X, appear at serializable so an insert cannot sneak into a scanned key range. They are a common reason a port from read committed to serializable suddenly deadlocks.",
+    "followUps": [
+      "Why does SQL Server take a U lock before an X lock? — So two updaters do not each hold S and then deadlock trying to convert to X.",
+      "Does an intent exclusive lock block readers by itself? — No. IX records that a finer lock exists. A real X on the table is what blocks every reader.",
+      "Which lock does NOLOCK still take? — Schema stability, Sch-S. An index rebuild that needs Sch-M can still block a NOLOCK query."
+    ]
+  },
+  {
+    "id": "db-006",
+    "topicId": "databases",
+    "order": 6,
+    "title": "Transaction isolation levels",
+    "prompt": "Walk through SQL Server isolation levels and say which anomalies each one still allows under the locking implementation.",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "isolation",
+      "concurrency",
+      "transactions"
+    ],
+    "spokenAnswer": "Read uncommitted allows dirty reads: you can see another transaction's uncommitted changes, and those changes may roll back. Read committed is the SQL Server default. You do not see uncommitted data, but the same query can see different committed values if you run it twice, and new rows can appear. Repeatable read holds shared locks until commit, so a row you read cannot change underneath you, but a phantom insert can still show up in a range. Serializable adds range locks so the set of rows you read stays stable. Snapshot and read committed snapshot are the optimistic pair: they use row versions instead of shared locks. Snapshot is transaction-scoped and can fail a write with a conflict. Read committed snapshot is statement-scoped and is turned on as a database option. I name the anomaly first, then the level that removes it, because the level names alone do not tell you what the application still has to handle.",
+    "explanation": "The locking implementations are the ones people meet when RCSI is off, which is still the default on a database you created without changing options.\n\nRead uncommitted is the NOLOCK behavior when you set the isolation level rather than the hint. Dirty reads are the obvious anomaly. You can also skip or double-read rows during page splits if the engine uses an allocation-order scan. I do not use it as a performance strategy.\n\nRead committed prevents dirty reads by taking short shared locks, or by reading the last committed version when RCSI is on. It does not prevent non-repeatable reads or phantoms. Two statements in one transaction are not one consistent picture. That surprises people who came from a mental model of a transaction-wide snapshot.\n\nRepeatable read holds S locks on rows that were read until commit. An update of those rows blocks. An insert of a new row that matches the same predicate does not, because no lock was taken on the gap. Serializable closes the gap with key-range locks. It is the only locking level that matches the textbook serializable definition, and it is also the level most likely to block and deadlock an OLTP workload if you set it on a busy transaction by habit.\n\nSnapshot isolation is enabled with ALLOW_SNAPSHOT_ISOLATION and chosen per transaction. The transaction sees the committed state as of its start. If two snapshot transactions update the same row, the second commit fails with error 3960 instead of blocking. Read committed snapshot does not give you that conflict detection and does not freeze the view for the whole transaction. Oracle's default read committed is closer to RCSI than to SQL Server's locking read committed. I keep that comparison for the RCSI question and do not pretend the names match across engines.\n\nEF Core uses whatever the connection's isolation level is. The database default is read committed unless someone changed it. Setting serializable in a DbContext to be safe is a common way to create deadlocks.",
+    "followUps": [
+      "Which level blocks phantom inserts? — Serializable, using key-range locks. Repeatable read still allows new rows in a range you already read.",
+      "What does snapshot do when two writers touch one row? — The later writer fails with error 3960 rather than waiting on the earlier writer's exclusive lock.",
+      "Does read committed mean the transaction sees one snapshot? — No, not on SQL Server. Each statement can see commits that happened after the transaction started."
+    ]
+  },
+  {
+    "id": "db-007",
+    "topicId": "databases",
+    "order": 7,
+    "title": "What NOLOCK actually does",
+    "prompt": "A teammate wants WITH (NOLOCK) on every select to stop blocking. What does the hint actually change, and what results can it return?",
+    "difficulty": "beginner",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "nolock",
+      "isolation",
+      "concurrency"
+    ],
+    "spokenAnswer": "NOLOCK is read uncommitted. The query can return rows another transaction has changed and will later roll back, and it can miss rows or return the same row twice when pages split during an allocation-order scan. It does not mean the query takes no locks. It still takes a schema-stability lock, so an index rebuild that needs a schema-modification lock will block it, and it will block that rebuild. I will not put it on every read to make a blocking problem go away. If readers and writers are blocking each other, the durable fix is read committed snapshot, shorter transactions, or a better index so the writer does not scan. NOLOCK is a deliberate dirty-read tool for a throwaway diagnostic or a metric that can be wrong, and even then I would rather say so in the code than hide it as a habit.",
+    "explanation": "The hint is equivalent to setting the transaction isolation level to read uncommitted for that table reference. Shared locks are skipped. Exclusive locks held by writers are ignored. If the writer rolls back, the reader has already acted on values that never committed. For a financial balance, a queue status, or a uniqueness check, that is a product bug, not a performance tweak.\n\nThe duplicate and missing row behavior is the part people have not seen. Under read uncommitted, SQL Server may scan a heap or an index in allocation order. If a page split moves a row the scan has not visited yet to a page the scan already passed, that row never appears. If the row moves forward, the scan can read it twice. There is no error. The result set is simply wrong. That is a bad property for a report that finance will reconcile, and it is an absurd property for a query that decides whether a job already ran.\n\nNOLOCK also does not protect you from schema locks, and it does not apply cleanly to every system catalog query on modern SQL Server. It is ignored or restricted in places, so it is not even a reliable hammer there.\n\nThe blocking problem the teammate is trying to solve is real. Locking read committed readers take S locks that conflict with X. The supported way to let readers proceed without dirty reads is READ_COMMITTED_SNAPSHOT, which serves the last committed version from the version store in tempdb. Writers still block writers, which you want. If the blocker is a long scan, an index that turns the scan into a short seek reduces the lock duration even under locking read committed. If the blocker is a transaction held open across an HTTP call, NOLOCK on the readers hides the symptom and leaves the lock in place for every writer.\n\nI treat a codebase full of NOLOCK as a review comment, not as a style. The exception is a human running an ad hoc estimate who accepts dirtiness. Application code is not that exception.",
+    "followUps": [
+      "Can NOLOCK return a row that was never committed? — Yes. That is a dirty read, and the writing transaction can still roll the change back.",
+      "Can the same row appear twice? — Yes. An allocation-order scan can double-read or skip rows when a page split moves them, with no error raised.",
+      "What should replace a blanket NOLOCK? — Read committed snapshot for non-blocking committed reads, plus shorter writer transactions and indexes that keep locks brief."
+    ]
+  },
+  {
+    "id": "db-008",
+    "topicId": "databases",
+    "order": 8,
+    "title": "Keyset pagination in T-SQL",
+    "prompt": "OFFSET pagination on Orders gets slower on later pages. Write a keyset query that returns the next page of a newest-first list without discarding rows.",
+    "difficulty": "beginner",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "pagination",
+      "keyset",
+      "t-sql"
+    ],
+    "spokenAnswer": "OFFSET and FETCH still have to walk and throw away every row before the page you asked for, so page 500 is more expensive than page 1 even when the index is perfect. I switch the API to keyset pagination. The client sends the CreatedAt and OrderId of the last row it showed. The next query seeks to that position with a tuple comparison and then reads only the next page. The sort has to be unique, so I add OrderId as a tie-breaker when two orders share a timestamp. The index matches that order. This does not support jumping to an arbitrary page number. If the product needs page numbers I keep a shallow OFFSET for small offsets and say so, but an infinite scroll or a next-page API should carry the key.",
+    "explanation": "Approach: seek to the last key the client already has, then read TOP (@PageSize) rows in the same order. CreatedAt alone is not a safe cursor if two rows can share it, so OrderId breaks the tie and makes the comparison stable. The OR form is what SQL Server can turn into a range seek on an index ordered by (CreatedAt, OrderId). A row constructor comparison is readable but not always as reliably optimized on older compatibility levels, so I keep the expanded predicate.\n\nThe index should be (CreatedAt DESC, OrderId DESC) INCLUDE the columns the page actually renders, or the ascending pair if the plan seeks that way. Without a matching index the keyset query is still correct and still scans.\n\nOFFSET (@PageNumber - 1) * @PageSize ROWS remains attractive because the API takes a page number. The cost is hidden: the engine reads the discarded rows, applies the filter, and only then returns the page. Sorts and key lookups on those discarded rows still happen. Users who click to the last page pay for the whole result.\n\nKeyset pagination has its own edges. If a row's CreatedAt is updated, the row can appear twice or vanish as the user pages. Inserts newer than the cursor do not shift the next page, which is what you want for a stable walk and wrong if you expected live reshuffling. Deletes can leave a gap the user never sees, which is acceptable for a feed. I document that the cursor is opaque and that the client must pass both values back unchanged.\n\nI still parameterize page size and cap it. A keyset query with a page size of a million is just a scan with extra syntax.",
+    "code": "SELECT TOP (@PageSize)\n    o.OrderId,\n    o.CreatedAt,\n    o.Status,\n    o.Total\nFROM dbo.Orders AS o\nWHERE o.CreatedAt < @LastCreatedAt\n   OR (o.CreatedAt = @LastCreatedAt AND o.OrderId < @LastOrderId)\nORDER BY o.CreatedAt DESC, o.OrderId DESC;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why is OFFSET slower on later pages? — The engine still reads and discards every qualifying row before the requested offset, so cost grows with the page number.",
+      "What makes the cursor unique? — Pair the sort column with a unique tie-breaker such as OrderId. A timestamp alone can skip or repeat rows.",
+      "Which index supports this seek? — An index on (CreatedAt, OrderId) matching the ORDER BY, with included columns for the list payload so the page does not key-lookup."
+    ]
+  },
+  {
+    "id": "db-009",
+    "topicId": "databases",
+    "order": 9,
+    "title": "Covering indexes and INCLUDE",
+    "prompt": "What makes an index covering, and when should a selected column be in the key versus in the INCLUDE list?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "covering-index",
+      "include"
+    ],
+    "spokenAnswer": "An index covers a query when the leaf already has every column the query needs, so SQL Server never goes back to the clustered index for that row. Columns you filter, join, or sort on belong in the key, in an order that matches equality predicates first and the range predicate last. Columns you only return belong in INCLUDE. Included columns sit on the leaf, not in the sort order, so they do not change which predicates can seek, but they do make the leaf wider. I would rather INCLUDE three narrow columns than copy the whole table into every nonclustered index. A covering index removes the key lookup. It does not make a non-selective predicate cheap, and it costs writes on every insert and on every update of an included column.",
+    "explanation": "The leaf of a nonclustered index always contains the key columns and the clustering key, which acts as the locator. INCLUDE adds payload columns to that leaf only. They are not stored in the non-leaf levels, so the b-tree stays narrower higher up than it would if those columns were part of the key. They also are not ordered. You cannot seek on an included column. If Status is only INCLUDE'd, a predicate on Status cannot drive a seek of that index.\n\nThat split is the design rule. Key columns answer how do I find the rows and in what order. Included columns answer what else do I need to return so I do not look the row up. A query that filters on TenantId and Status and returns Total wants the key (TenantId, Status) and INCLUDE (Total). Putting Total in the key would sort the leaf by Total as well, which helps only if you also range or order on Total.\n\nWidth is the cost. Every extra included column lowers rows per page, raises logical reads for a range, and adds log and latch work when the column changes. Updating an included column is an update of the nonclustered index, not a free annotation. Including nvarchar(max) or a wide description on a hot OLTP index is how a covering index becomes the new problem.\n\nCovering is per query, not a property of the index alone. The same index can cover one select list and force lookups for a wider one. SELECT * is almost never covered once the table has more columns than you are willing to duplicate. In review I ask which query is on the critical path and I cover that one, then I watch write latency. One covering index for the checkout read is justified. Five slightly different covering indexes for five reports usually means the reports should hit a columnstore or a replica instead of the OLTP key path.",
+    "followUps": [
+      "Can you seek on an INCLUDE column? — No. Included columns exist only at the leaf and are not part of the ordered key.",
+      "Does INCLUDE avoid storing the clustered key? — No. The clustering key is already in the leaf as the row locator, whether you include anything else or not.",
+      "When is a covering index the wrong tool? — When the query is not selective or the included columns are wide and frequently updated. The write cost lands on every modification of those columns."
+    ]
+  },
+  {
+    "id": "db-010",
+    "topicId": "databases",
+    "order": 10,
+    "title": "SARGable predicates",
+    "prompt": "What does SARGable mean in SQL Server, and which common predicate shapes stop an index from being seeked?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "sargability",
+      "indexes",
+      "query-optimizer"
+    ],
+    "spokenAnswer": "SARGable means the predicate can be used as a search argument. The column sits alone on one side, and the other side is a constant, a parameter, or a range the optimizer can turn into a start and end key. Wrapping the column in a function breaks that. YEAR(OrderDate), LEFT(OrderNumber, 3), a CONVERT of the column, and column plus one all force a scan or a residual filter even when an index exists. A leading wildcard, LIKE '%abc', is not SARGable. LIKE 'abc%' is, because it is a range on the key. I rewrite the predicate so the column is naked, or I persist a computed column and index that if the expression is the real access path. I do not wrap the column just to make the parameter's type match.",
+    "explanation": "The optimizer builds a seek by computing a lower and upper bound and walking the b-tree to that leaf range. It can do that only when it knows how the column's stored value relates to the bound. YEAR(OrderDate) = 2026 does not give it a range on OrderDate until it evaluates the function for every row. The equivalent range, OrderDate >= '20260101' AND OrderDate < '20270101', is the same business rule and is a seek. LEFT(OrderNumber, 3) = 'SO-' is OrderNumber LIKE 'SO-%' if the collation's sort order matches the prefix, which it does for a normal binary-comparable code.\n\nImplicit conversion is the SARGability bug teams miss because the query text looks clean. If the column is varchar and the parameter is nvarchar, precedence converts the column. The plan shows CONVERT_IMPLICIT on the column. The predicate is no longer a naked column even though nobody wrote a function. The fix is to convert the parameter, or to change one of the types, never to convert the column in the query text.\n\nSome wrappers are safe. A comparison of the column to a function of the parameter, such as OrderDate >= DATEADD(day, -7, @AsOf), is SARGable because the function runs once for the parameter. ISNULL(Status, 'Open') = 'Open' is not a safe pattern: it hides nulls inside an expression and often blocks a seek. A persisted computed column on the expression, indexed, is the escape hatch when the application genuinely must filter on a transformed value. The computed column has to be deterministic and precise, and the query has to use the same expression so the optimizer matches it.\n\nOR across different columns, and leading-wildcard search, are the other everyday misses. OR of two SARGable predicates on the same column is still a pair of ranges. OR of predicates on different columns often becomes a scan unless the optimizer rewrites it as a union of seeks. I look at the plan's Seek Predicate versus Predicate properties. A filter sitting in Predicate, not Seek Predicate, is residual and is where the non-SARGable work went.",
+    "followUps": [
+      "Is LIKE 'SO-%' SARGable? — Yes. It is a range on the leading characters. LIKE '%SO-' is not, because there is no start key.",
+      "Is DATEADD on the parameter safe? — Yes. Wrapping the parameter keeps the column naked. Wrapping the column does not.",
+      "Where do you see the failed seek in a plan? — The column predicate shows up under Predicate as a residual, or CONVERT_IMPLICIT wraps the column, and the operator is a scan."
+    ]
+  },
+  {
+    "id": "db-011",
+    "topicId": "databases",
+    "order": 11,
+    "title": "Key lookups and when they hurt",
+    "prompt": "What is a key lookup in a SQL Server plan, and how do you decide whether to remove it or leave it alone?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "key-lookup",
+      "covering-index"
+    ],
+    "spokenAnswer": "A key lookup is a bookmark lookup into the clustered index. The optimizer used a nonclustered index to find the keys, then for each key it fetched columns that are not in that index. On a heap the same operator is a RID lookup. A handful of lookups is cheap and is the reason nonclustered indexes stay narrow. Tens of thousands of lookups are random reads against the clustered index, and that plan loses to a scan of a covering index or of the clustered leaf. I look at the actual number of executions on the lookup, not the estimate. If the lookup columns are few and narrow and this query is hot, I INCLUDE them. If the query returns most of the table, I stop asking the nonclustered index to cover it and I let a scan do the work.",
+    "explanation": "The operator sits under a nested loops join. The outer input is the nonclustered seek or scan. The inner input is the lookup, executed once per outer row. The lookup output list is the list of columns you failed to cover. That list is the index change, if you decide a change is warranted.\n\nCost is random I/O and random logical reads. Each lookup descends the clustered b-tree, which is a few pages, but the leaf pages are not next to each other in the order of the nonclustered key. A spinning disk made this obvious. On SSD it is still logical reads, cache pollution, and CPU. If the clustered index is wide, each lookup pulls a wide row into the buffer pool to return two columns.\n\nThe optimizer chooses the lookup when it believes the outer row count is small. A bad estimate turns a plan that should have scanned into a lookup plan that runs for minutes. The fix in that case may be statistics, not INCLUDE. Adding included columns to satisfy a plan that was only chosen because of a bad estimate makes the index wider for every other query. I want the actual execution plan before I widen anything.\n\nThere is a threshold where covering is the wrong response. If the predicate matches forty percent of the table, a clustered scan reads the leaf sequentially and finishes sooner than a seek plus lookups, and it needs no new index. If five queries each want a different wide set of columns, five covering indexes will tax every insert. I cover the checkout path and I question the report path.\n\nRID lookups are the heap version and are slightly worse over time because forwarded records add another hop when a row has moved. Clustering the table removes the RID lookup class and replaces it with key lookups, which is usually a net win if the clustering key is narrow.",
+    "followUps": [
+      "What is the heap equivalent of a key lookup? — A RID lookup. The nonclustered leaf stores a file:page:slot locator instead of the clustering key.",
+      "Which plan property tells you it is painful? — Actual executions on the Key Lookup operator. A high number means a random clustered read per qualifying row.",
+      "When do you leave the lookup in place? — When actual executions are tiny. A narrow nonclustered index plus a rare lookup is cheaper than widening the leaf for every write."
+    ]
+  },
+  {
+    "id": "db-012",
+    "topicId": "databases",
+    "order": 12,
+    "title": "Implicit conversion on the column",
+    "prompt": "How does an implicit conversion in SQL Server turn a supported index seek into a scan, and how do you spot it in a plan?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "implicit-conversion",
+      "sargability",
+      "entity-framework"
+    ],
+    "spokenAnswer": "SQL Server converts the lower-precedence type to the higher one. If the column is the lower type, the conversion is applied to every column value, the predicate is no longer a naked key, and the seek is gone. The classic pair is a varchar column compared with an nvarchar parameter, which is what EF Core and SqlClient send for a .NET string. The plan shows a warning and CONVERT_IMPLICIT wrapped around the column. I fix the types so they match. I convert the parameter to the column's type if the column is deliberately varchar. I change the column to nvarchar if the data is Unicode. I never convert the column in the query to silence the warning, because that keeps the scan. The same trap exists for date versus datetime2 and for decimal versus int when the column is the side that loses precedence.",
+    "explanation": "Data type precedence is a fixed list. nvarchar outranks varchar. datetime2 outranks datetime. decimal outranks int. The comparison is performed in the higher type, so the lower side is converted. Conversion of a parameter or a literal happens once and does not block a seek. Conversion of the column happens per row and blocks a seek on that column. That asymmetry is the whole bug.\n\nIn the actual or estimated plan, open the predicate. You want to see Column = @p. You do not want to see CONVERT_IMPLICIT(nvarchar(20), Column, 0) = @p. There is often a yellow warning for a type conversion that may affect cardinality. The cardinality problem is real: the histogram is on the stored type, and a converted column does not use it cleanly, so you can get both a scan and a bad estimate.\n\nEF Core's default string mapping is nvarchar. A database that standardized on varchar for account codes, ISBNs, or ISO currency codes will scan on every LINQ equality unless the property is configured with the column type or a value converter that emits varchar. I would rather fix the model once than hint every query. The other direction matters too. An nvarchar column compared with a varchar parameter converts the parameter and can still seek, so the dangerous direction is specifically column-side conversion.\n\nThere is a second, quieter cost. A scan caused by conversion holds locks longer under locking read committed if it is inside a write transaction, and it burns CPU converting millions of values that were already stored correctly. People add NOLOCK or more indexes and the plan still scans, because another index on the same varchar column has the same type mismatch.\n\nI also check computed predicates in views. A view that casts a varchar business key to nvarchar for a report will hide the conversion from the procedure that selects from the view. The plan, not the outer procedure text, is where I confirm the seek survived.",
+    "followUps": [
+      "Which side of the comparison is safe to convert? — The parameter or literal. Converting the column makes the predicate non-SARGable.",
+      "Why is EF Core a frequent cause? — It parameterizes .NET strings as nvarchar, which outranks a varchar column and flips the conversion onto the column.",
+      "Does the plan warn you? — Usually yes, with a type-conversion warning, and the predicate text shows CONVERT_IMPLICIT around the column."
+    ]
+  },
+  {
+    "id": "db-013",
+    "topicId": "databases",
+    "order": 13,
+    "title": "Leading columns of an index",
+    "prompt": "Orders are filtered by TenantId and Status, then often by a CreatedAt range, and the API returns Total. Write the index and the query shape that can seek it.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "leading-columns",
+      "covering-index"
+    ],
+    "spokenAnswer": "An index on (TenantId, Status, CreatedAt) can seek only when the predicate supplies the left prefix. TenantId alone can seek. TenantId plus Status can seek. All three can seek, with CreatedAt as a range. Status alone, or CreatedAt alone, cannot seek this index, because those columns are not a left prefix. I put equality columns first and the range column last. Total is not a filter, so it goes in INCLUDE and the checkout query is covered. If a different query filters only by CreatedAt, that is a different index, not a reason to rotate this key and break the tenant filter. I would rather have two indexes than one index whose leading column nobody predicates.",
+    "explanation": "Approach: build the key in equality-then-range order and INCLUDE the payload. The seek predicate can use TenantId and Status as equalities and CreatedAt as an inequality because each column to the left of the range is constrained. If CreatedAt were the second key column, a range on CreatedAt would stop the index from using Status as a seek predicate. That is the same leftmost-prefix rule as any b-tree.\n\nSelectivity does not override the prefix rule. A very selective Status value still cannot seek an index that starts with TenantId if the query does not supply TenantId. The optimizer may scan that index if it is narrow enough, but it will not position the b-tree at Status. In a multi-tenant system I want TenantId leading on the OLTP indexes anyway, because almost every query is tenant-scoped and it keeps one tenant's range together.\n\nThe INCLUDE (Total) clause is what removes the key lookup for this specific select list. Adding more included columns later is a write cost. I do not include every column of Orders to make SELECT * covered.\n\nA query that omits Status but supplies TenantId and a CreatedAt range can still seek TenantId and apply CreatedAt as a residual, or seek a TenantId range and filter Status if Status is not provided as an equality before the range. I read the Seek Predicate in the plan to see how much of the key was actually used. If Status is only residual, the key order is wrong for that query or the query should be changed.\n\nFiltered indexes and column order interact. A filter of Status = 'Open' plus a key of (TenantId, CreatedAt) is another valid design when almost all traffic is for open orders. I pick that only when the literal filter is stable. For this prompt the three-column key matches the predicates the API actually sends.",
+    "code": "CREATE INDEX IX_Orders_Tenant_Status_Created\nON dbo.Orders (TenantId, Status, CreatedAt)\nINCLUDE (Total);\n\nSELECT o.Total\nFROM dbo.Orders AS o\nWHERE o.TenantId = @TenantId\n  AND o.Status = @Status\n  AND o.CreatedAt >= @From\n  AND o.CreatedAt < @To;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Can a query on CreatedAt alone seek this index? — No. CreatedAt is not a left prefix. That query needs its own index or it will scan.",
+      "Why is Status before CreatedAt? — Status is an equality and CreatedAt is a range. A range column ends the seek prefix, so it belongs last.",
+      "Why is Total not in the key? — The query only returns it. INCLUDE covers the select list without changing seek order."
+    ]
+  },
+  {
+    "id": "db-014",
+    "topicId": "databases",
+    "order": 14,
+    "title": "Filtered indexes",
+    "prompt": "Active order numbers must be unique, but closed orders may reuse a number. Write a filtered unique index and a query that can actually use it.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "filtered-index",
+      "uniqueness"
+    ],
+    "spokenAnswer": "I create a unique nonclustered index on OrderNumber filtered to Status = 'Active'. Closed rows are outside the index, so they can repeat a number, and two active rows cannot. The filter has to be a deterministic predicate the optimizer can prove. A query uses the index only when its predicate implies the filter. A literal Status = 'Active' does. A parameter @Status often does not, because the plan is cached for any value and the optimizer will not bind a filtered index it cannot prove. For the hot path I either hard-code the literal, use OPTION (RECOMPILE) so the sniffed value is embedded, or split the active query from the general query. I also keep the filter in every insert and update path, because moving a row out of 'Active' is an index delete and a mistake in the status string creates a duplicate the index will not see.",
+    "explanation": "Approach: the unique filtered index enforces the business rule inside the engine instead of in a trigger. The WHERE clause on the index is the set of rows that participate. Rows that fail the filter are not in the b-tree and do not collide. The query below repeats Status = 'Active' as a literal so the optimizer can match the filter and seek the index for OrderNumber.\n\nMatching is stricter than people expect. The query predicate must be a superset proof: the optimizer has to know every row this query returns is inside the filter. Parameters hide that proof at compile time. Auto-parameterization of a literal can also defeat matching. OPTION (RECOMPILE) compiles with the specific value and can match, at the cost of a compile per execution. If this lookup runs thousands of times per second with a known status, a separate procedure whose text contains the literal is the stable fix.\n\nStatistics on a filtered index are built only on the filtered rows. That is a feature: the histogram describes active orders, not the whole history. It is also a foot-gun if the filter is highly skewed and you forget that updates crossing the filter boundary have to maintain the index.\n\nThe index must be valid for the writes. An UPDATE that changes Status from Active to Closed removes the key. An UPDATE that changes it back inserts the key and can fail the unique constraint, which is what you want. SET options matter when you create the index: QUOTED_IDENTIFIER and the usual required set must match the sessions that modify the table, or writes fail with an error about the filtered index. I test an insert of two active duplicates, an insert of two closed duplicates, and a parameterized query under the actual plan before I call the index done.\n\nFiltered indexes are not a substitute for a partition. They are a small, selective subset with a constraint. If the active set is most of the table, the filter buys little and the matching rules are not worth it.",
+    "code": "CREATE UNIQUE INDEX UX_Orders_ActiveOrderNumber\nON dbo.Orders (OrderNumber)\nWHERE Status = 'Active';\n\nSELECT o.OrderId, o.Total\nFROM dbo.Orders AS o\nWHERE o.OrderNumber = @OrderNumber\n  AND o.Status = 'Active';",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why might a parameterized Status miss the index? — The cached plan must be safe for every parameter value, so the optimizer skips a filtered index it cannot prove.",
+      "Do closed rows consume uniqueness? — No. They are outside the filter, so they are not in the index and may repeat an order number.",
+      "What extra write does a status change do? — Leaving or entering the filter deletes or inserts the key in the filtered index, and re-entry can raise a duplicate-key error."
+    ]
+  },
+  {
+    "id": "db-015",
+    "topicId": "databases",
+    "order": 15,
+    "title": "RCSI versus Oracle read consistency",
+    "prompt": "How does SQL Server read committed snapshot differ from locking read committed, and how does that compare with Oracle's default read consistency?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "oracle",
+      "rcsi",
+      "isolation",
+      "version-store"
+    ],
+    "spokenAnswer": "Locking read committed takes short shared locks so a reader waits on a writer and a writer waits on a reader who still holds the row. Read committed snapshot is a database option. Readers use row versions in tempdb and do not take shared locks, so they see the latest committed image as of the start of the statement. Writers still take exclusive locks and still block each other. Oracle's default read committed is already statement-level read consistency, served from undo, and readers do not block writers. A .NET lead moving from Oracle usually turns READ_COMMITTED_SNAPSHOT on to get that shape. It is not Oracle serializable, and it is not SQL Server snapshot isolation. Each statement can see a newer commit than the previous statement in the same transaction. The Oracle failure mode for a long read is ORA-01555 snapshot too old. The SQL Server failure mode is tempdb filling with the version store because a long transaction will not let versions be cleaned up.",
+    "explanation": "RCSI is enabled with ALTER DATABASE ... SET READ_COMMITTED_SNAPSHOT ON. That change requires exclusive access to the database: other sessions have to be drained. After it is on, every transaction that asks for read committed, which is the default and what EF Core uses unless you override it, becomes a versioned reader. You do not set a different isolation level in the application. That surprise is useful and dangerous. Useful because you do not have to touch every query. Dangerous because the blocking profile of the whole database changes in one switch, and any code that depended on shared locks to serialize a read-modify-write will start losing updates.\n\nStatement-level consistency means a single SELECT sees rows that were committed when the statement started, even if those rows change while the scan runs. It does not mean the next SELECT in the same transaction sees the same rows. If you need a stable view across several queries, that is snapshot isolation: ALLOW_SNAPSHOT_ISOLATION ON, then SET TRANSACTION ISOLATION LEVEL SNAPSHOT. Snapshot can fail a later update with error 3960 if another transaction committed a change to a row you also write. RCSI does not raise 3960. Last writer wins unless you have a rowversion predicate.\n\nOracle matches the statement-level behavior by default. Undo segments hold the prior image, and the statement's SCN fixes the view. Writers do not block readers. A transaction that needs a frozen view sets serializable or read only, and an inconsistent write fails with ORA-08177 rather than waiting. The operational contrast I mention in an interview is where the old rows live and how they fail. Oracle undo that has been overwritten surfaces as snapshot too old on the reader. SQL Server keeps versions until the oldest transaction that might need them ends, so a forgotten transaction grows tempdb until allocations fail for everyone, including writers who need version space.\n\nI also warn about the lock graph. Deadlocks that were S versus X often disappear. Deadlocks that were X versus X remain. After enabling RCSI I retest the hot transactions instead of assuming locking bugs got strictly better. Triggers and the inserted and deleted tables see the statement's versions. Indexed views and some features have their own restrictions. I check tempdb size and the version store DMVs on the first business day, not the next postmortem.",
+    "followUps": [
+      "Does RCSI stop two writers from blocking? — No. Writers still take exclusive locks. Only the shared locks of readers are replaced by versions.",
+      "What is the Oracle equivalent of a long SQL Server version chain? — A long query that needs undo which has already been reused, which fails with ORA-01555 snapshot too old.",
+      "How do you get a transaction-wide snapshot on SQL Server? — Enable ALLOW_SNAPSHOT_ISOLATION and set the transaction to SNAPSHOT. RCSI stays statement scoped."
+    ]
+  },
+  {
+    "id": "db-016",
+    "topicId": "databases",
+    "order": 16,
+    "title": "The fill factor myth",
+    "prompt": "A colleague wants a server-wide fill factor of 70 to stop index fragmentation. What does fill factor actually do, and when is a lower value justified?",
+    "difficulty": "intermediate",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "fill-factor",
+      "fragmentation"
+    ],
+    "spokenAnswer": "Fill factor applies when an index is created or rebuilt. It leaves a percentage of each leaf page empty at that moment. It does not keep that space free afterwards. Inserts fill the gaps, and the next rebuild is what restores them. A fill factor of 70 makes the index about forty percent larger, so every range scan reads more pages, the buffer pool holds less of the working set, and backups and statistics get heavier. I leave the default of 100, which is full pages, for indexes that grow at the end, such as an identity cluster. I lower fill factor only on an index that is repeatedly split in the middle between rebuilds, and I would rather fix a random GUID clustering key than paper over it with empty space. Fragmentation of a 200-page index is not a performance problem. I do not rebuild indexes on a schedule just to reapply a fill factor nobody measured.",
+    "explanation": "The myth is that fill factor is a continuous reservation, like PCTFREE maintained on every insert in some other engines' mental model. In SQL Server the percentage is a rebuild-time setting. The moment the rebuild finishes, normal inserts and updates pack rows into the reserved space until pages split again. A nightly rebuild with fill factor 70 is a nightly expansion of the index so that daytime inserts have somewhere to land. If the insert pattern is append-only, those pages never needed the gap, and you paid extra reads all day for nothing.\n\nPage splits are the pain people are trying to avoid. A split costs log, latch time, and leaves logical fragmentation so range scans jump around. Mid-leaf splits happen when the key is random, or when an update grows a variable-length column and the row no longer fits. The correct fix for random keys is a sequential clustering key, or accepting the GUID as a nonclustered key. OPTIMIZE_FOR_SEQUENTIAL_KEY in SQL Server 2019 addresses last-page latch contention on an ever-increasing key. That is the opposite problem from mid-page splits, and fill factor does not solve last-page latch contention because the hot page is the new last page, which fill factor emptied only at rebuild time and which is immediately filled again.\n\nI measure before I set a value. sys.dm_db_index_physical_stats can show avg_page_space_used_in_percent and fragmentation, but fragmentation on an SSD matters far less than it did on a single spindle, and it matters little if the index is already in memory. A large range-scanned index with chronic mid-page splits is the case for a modest fill factor, often 80 or 90, applied to that index only. Server-wide 70 is how a data file grows overnight and checkout reads get slower.\n\nRebuilds also have locking consequences. They are not free maintenance. Reapplying fill factor with a full rebuild during the day can block even when ONLINE is on, at the start and end schema locks. I would rather have a targeted fill factor and a rare rebuild than a policy that rebuilds everything under 30 percent fragmentation regardless of size.",
+    "followUps": [
+      "Does fill factor reserve space on every insert? — No. It only leaves free space when the index is built or rebuilt. Later inserts consume that space.",
+      "What is a better fix for GUID fragmentation? — Cluster on a sequential key and put the GUID in a nonclustered unique index, instead of leaving every page 30 percent empty.",
+      "Does fill factor fix last-page PAGELATCH? — No. The hot latch is on the newly appended page. OPTIMIZE_FOR_SEQUENTIAL_KEY or a different insert pattern addresses that."
+    ]
+  },
+  {
+    "id": "db-017",
+    "topicId": "databases",
+    "order": 17,
+    "title": "Rewrite a non-SARGable filter",
+    "prompt": "This orders report filters on the year of OrderDate and a prefix of OrderNumber, and the plan scans. Rewrite the predicates so an index on those columns can seek.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "sargability",
+      "t-sql",
+      "indexes"
+    ],
+    "spokenAnswer": "Both predicates wrap the column, so neither one is a search argument. YEAR(OrderDate) has to be computed for every row, and LEFT(OrderNumber, 3) does the same. I turn the year into a half-open range on OrderDate, from the first instant of the year up to but not including the next year. I turn the prefix into LIKE 'SO-%'. The column is then naked on the left, and an index that leads with OrderDate or with OrderNumber can seek. I keep the range half-open so a datetime2 value on the last day of the year is included and the first instant of the next year is not. If the index leads with OrderDate, the prefix test may be residual, which is fine if the year range is already selective. If the prefix is the selective part, the leading column should be OrderNumber instead.",
+    "explanation": "Bug: YEAR(OrderDate) and LEFT(OrderNumber, 3) are functions of the stored column. The optimizer cannot walk a b-tree on OrderDate or OrderNumber because the key order is the raw value, not the function output. The plan is a scan, often with both filters as residual predicates, and it reads every leaf page even though the business question is a single year and a single prefix.\n\nThe rewritten form gives a closed lower bound and an open upper bound. That pattern is safer than BETWEEN with a hand-built end of day, which misses or double-counts fractional seconds on datetime2. LIKE 'SO-%' is a range seek on OrderNumber under an ordinary collation: everything from the prefix up to the next prefix. A leading wildcard would not be.\n\nIndex order still decides which predicate seeks and which is residual. An index on (OrderDate, OrderNumber) seeks the year and can include the prefix in the seek if the prefix is an equality-style range it can combine, but a range on the first column already consumed the prefix rule's equality slot. In practice I look at the Seek Predicate. If OrderNumber is residual and the year still returns millions of rows, I add an index that leads with OrderNumber and then OrderDate, or I filter the more selective predicate first with a covering index aimed at this report.\n\nI do not persist YEAR(OrderDate) as the first fix. A computed column is justified when the expression cannot be rewritten as a range, not when it can. I also check that the parameters are the same type as the columns so a CONVERT_IMPLICIT does not put the scan straight back.",
+    "code": "SELECT o.OrderId, o.OrderNumber, o.OrderDate\nFROM dbo.Orders AS o\nWHERE YEAR(o.OrderDate) = 2026\n  AND LEFT(o.OrderNumber, 3) = 'SO-';\n\nSELECT o.OrderId, o.OrderNumber, o.OrderDate\nFROM dbo.Orders AS o\nWHERE o.OrderDate >= '20260101'\n  AND o.OrderDate < '20270101'\n  AND o.OrderNumber LIKE 'SO-%';",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why not use BETWEEN on the last second of the year? — A closed upper bound on datetime2 drops fractional values or double-counts the boundary. A half-open range does not.",
+      "Does LIKE 'SO-%' seek? — Yes, when OrderNumber is a seekable prefix of the index. LIKE '%SO-' cannot seek.",
+      "What if the year range is huge and the prefix is rare? — Lead the index with OrderNumber so the selective prefix seeks, and let the date test run on that small range."
+    ]
+  },
+  {
+    "id": "db-018",
+    "topicId": "databases",
+    "order": 18,
+    "title": "Fix an implicit conversion",
+    "prompt": "GetAccount seeks in SSMS when you paste a literal, but the EF call scans. The column AccountCode is varchar. Fix the procedure so the seek survives an nvarchar parameter.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "implicit-conversion",
+      "t-sql",
+      "entity-framework"
+    ],
+    "spokenAnswer": "The procedure parameter is nvarchar, and the column is varchar. Precedence converts the column on every row, so the index on AccountCode cannot be seeked. A literal in SSMS is typed as varchar when it does not use an N prefix, which is why the ad hoc test looks fast and the application does not. I change the parameter to varchar(16) so it matches the column. If this code can contain characters outside the code page, the column should become nvarchar instead, and the parameter stays nvarchar. I do not wrap AccountCode in CONVERT inside the WHERE clause. That keeps the types looking aligned in the text and preserves the scan. After the change I want the actual plan from a SqlClient call, not from a local literal, and the predicate should be a plain equality with no CONVERT_IMPLICIT on the column.",
+    "explanation": "Bug: the original parameter is nvarchar(16). Comparing varchar to nvarchar converts the varchar side. The seek predicate becomes a function of AccountCode, cardinality estimates ignore the histogram in the way a naked equality would not, and the plan scans. EF Core reproduces this whenever a string property is mapped to a varchar column without an explicit relational type, because the provider sends nvarchar.\n\nCasting the parameter, or declaring it as varchar, converts one value and leaves the column seekable. The length should match the column so you do not silently truncate a too-long code into a value that happens to match a shorter key. If truncation is possible I would rather the procedure reject it than seek to a chopped code.\n\nChanging the column to nvarchar is the right fix when account codes are not actually ASCII. That change on a large table is not a metadata flick: altering varchar to nvarchar is a size-of-data rewrite and takes a schema-modification lock for the duration unless you build a new column, backfill in batches, and cut over. I do not pretend that alter is free just because it would also solve the plan bug.\n\nThe SSMS discrepancy is worth saying in the interview. A non-Unicode literal can produce a different plan from the application's Unicode parameter, and SSMS may also use different SET options, so the ad hoc plan is not proof the procedure is fine. I capture the plan of the RPC from the app, or I execute the procedure with an explicit nvarchar variable, before I sign off.",
+    "code": "CREATE OR ALTER PROCEDURE dbo.GetAccount\n    @AccountCode varchar(16)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    SELECT a.AccountId, a.Name\n    FROM dbo.Account AS a\n    WHERE a.AccountCode = @AccountCode;\nEND;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why did a pasted literal seek? — A non-Unicode literal is varchar, so it matches the column. EF sends nvarchar, which flips the conversion onto the column.",
+      "What does the bad predicate look like? — CONVERT_IMPLICIT to nvarchar wrapped around AccountCode, compared with the parameter, often with a plan warning.",
+      "When would you alter the column instead? — When the code must store Unicode. Do that as a batched cutover on a large table, not as an in-place alter during the day."
+    ]
+  },
+  {
+    "id": "db-019",
+    "topicId": "databases",
+    "order": 19,
+    "title": "MERGE upsert race",
+    "prompt": "Two sessions upsert the same widget with MERGE and sometimes both insert, or a partial source deletes every other widget. What is wrong, and what pattern do you use instead?",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "merge",
+      "concurrency",
+      "upsert"
+    ],
+    "spokenAnswer": "An unguarded MERGE is not a locked read of the target. Two sessions can both decide the key is missing and both insert. If there is no unique constraint you get duplicates. If there is, one statement fails and the client retries blindly. WHEN NOT MATCHED BY SOURCE THEN DELETE is worse: if the source is one page of widgets, every widget that is not in that page is deleted. I do not use MERGE for a general upsert. I update under UPDLOCK and HOLDLOCK, then insert where the key is still absent, inside one transaction, with a unique constraint as the backstop. If I am forced to keep MERGE I add HOLDLOCK on the target and I delete the BY SOURCE clause unless the source really is the complete set. MERGE also has to end with a semicolon. I would rather the boring two-statement form that I can lock and explain.",
+    "explanation": "Bug: the MERGE in the first batch reads the target without a serializable range lock. Under read committed, both sessions can see no match, both take the insert action, and the unique index is the only thing that saves you. Without that index the table is now wrong. WHEN NOT MATCHED BY SOURCE THEN DELETE treats the USING set as the full population. A TVP that contains the rows the user edited is not the full population, and the delete action removes every other key in the table. That bug ships as a one-row sync.\n\nHOLDLOCK on the MERGE target is SERIALIZABLE for the join range, so the second session waits instead of inserting. It fixes the race only if you also understand the rest of MERGE: triggers fire once per action, filtered indexes have had MERGE bugs across versions, and the statement is hard to reason about when there are three WHEN clauses. I still prefer the explicit update-then-insert.\n\nThe second batch takes UPDLOCK and HOLDLOCK on the rows it might update, so a concurrent upsert of the same key blocks instead of inserting. The insert then uses NOT EXISTS against a key that is locked for the rest of the transaction. A unique constraint remains mandatory. Locks are a performance tool and a correctness tool; the constraint is what makes a bug loud.\n\nI also keep the transaction short. Holding UPDLOCK across an HTTP call is how this pattern deadlocks checkout. EF Core does not emit MERGE for SaveChanges. This bug shows up in stored procedures the app calls for sync screens, and in hand-written SQL. I review any MERGE that arrived from an Oracle MERGE habit: Oracle's MERGE has the same logical BY SOURCE danger, and neither engine makes an unlocked upsert atomic by brand name.",
+    "code": "MERGE dbo.Widget AS t\nUSING @Incoming AS s\nON t.WidgetId = s.WidgetId\nWHEN MATCHED THEN UPDATE SET t.Name = s.Name\nWHEN NOT MATCHED BY TARGET THEN INSERT (WidgetId, Name) VALUES (s.WidgetId, s.Name)\nWHEN NOT MATCHED BY SOURCE THEN DELETE;\n\nBEGIN TRANSACTION;\nUPDATE t\nSET t.Name = s.Name\nFROM dbo.Widget AS t WITH (UPDLOCK, HOLDLOCK)\nJOIN @Incoming AS s ON s.WidgetId = t.WidgetId;\n\nINSERT INTO dbo.Widget (WidgetId, Name)\nSELECT s.WidgetId, s.Name\nFROM @Incoming AS s\nWHERE NOT EXISTS (\n    SELECT 1 FROM dbo.Widget AS t WHERE t.WidgetId = s.WidgetId\n);\nCOMMIT TRANSACTION;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "What does WHEN NOT MATCHED BY SOURCE delete? — Every target row that is not in the source. A partial page of edits will wipe the rest of the table.",
+      "Does a unique index replace the lock? — It turns the double insert into an error. You still need a retry and the lock if you want the second session to update instead of failing.",
+      "Why HOLDLOCK on the update? — It holds a serializable range so the other session cannot insert the same missing key before this transaction commits."
+    ]
+  },
+  {
+    "id": "db-020",
+    "topicId": "databases",
+    "order": 20,
+    "title": "Pass a set with a TVP",
+    "prompt": "A checkout call must replace the lines of one order in a single round trip. Write the table type and procedure signature you would use for a table-valued parameter.",
+    "difficulty": "intermediate",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "tvp",
+      "t-sql",
+      "stored-procedures"
+    ],
+    "spokenAnswer": "I define a user-defined table type for the line shape and pass it to the procedure as a readonly table-valued parameter. One round trip sends the whole set. The procedure joins the TVP to OrderLine instead of the client looping on inserts. TVP rows live in tempdb and have no column statistics. The optimizer often guesses badly for a large TVP, so if the set can be big I insert it into a temporary table first and let that table get statistics. I do not use a TVP for hundreds of thousands of rows. That is a bulk copy into a staging table. From .NET the parameter is SqlDbType.Structured with the type name, and the column order has to match the type definition exactly. The type is part of the contract: altering it means dropping procedures that reference it.",
+    "explanation": "Approach: the table type declares the columns, nullability, and a primary key so the client cannot send two of the same line number in one call. The procedure parameter is marked READONLY, which is required syntax, not a hint. Inside the procedure the TVP is a table variable-like object. You can join it, but you cannot create a nonclustered index on it after the fact beyond what the type defined, and you cannot update it.\n\nCardinality is the sharp edge. For years the estimate for a table variable or TVP was one row. SQL Server 2019 deferred compilation uses the actual row count at first execution for table variables, but a TVP still has no column-level histogram. A join that filters on Sku inside a large TVP can pick a nested loop that was sized for a handful of lines. If traces show a bad plan, the practical fix is INSERT INTO #Lines SELECT ... FROM @Lines, then update statistics or just rely on the temp table's auto stats, and join to #Lines. That is an extra write into tempdb, which is cheaper than a bad join against Orders.\n\nThe replace semantics belong in the procedure: delete lines for the order that are not in the TVP, update matches, insert the rest, in one transaction. I do not use WHEN NOT MATCHED BY SOURCE against all of OrderLine, only against the lines of @OrderId. The TVP pattern makes that scoped delete easy to get wrong if someone joins carelessly.\n\nPermissions and deployment matter. GRANT EXECUTE on the procedure is not always enough historically; the caller needs permission to reference the type. Changing a column means coordinating the .NET DataTable or SqlDataRecord order. I treat the type as a versioned API. For a high-frequency checkout of a few dozen lines, a TVP is the right tool. For a nightly file, SqlBulkCopy or bcp into a heap is the right tool.",
+    "code": "CREATE TYPE dbo.OrderLineTvp AS TABLE\n(\n    LineNumber int NOT NULL,\n    Sku varchar(32) NOT NULL,\n    Qty int NOT NULL,\n    PRIMARY KEY (LineNumber)\n);\n\nCREATE OR ALTER PROCEDURE dbo.ReplaceOrderLines\n    @OrderId int,\n    @Lines dbo.OrderLineTvp READONLY\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SELECT l.LineNumber, l.Sku, l.Qty\n    FROM @Lines AS l;\nEND;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why is READONLY required? — A TVP cannot be modified inside the procedure. The keyword is mandatory syntax on the parameter.",
+      "Where do TVP rows live, and do they have statistics? — In tempdb. They do not have column histograms, so large TVPs should be copied into a temp table before a complex join.",
+      "When do you stop using a TVP? — When the set is huge or streaming. Bulk load into a staging table instead of pushing hundreds of thousands of rows through a table-valued parameter."
+    ]
+  },
+  {
+    "id": "db-021",
+    "topicId": "databases",
+    "order": 21,
+    "title": "Find the head blocker",
+    "prompt": "Checkout calls start timing out and SQL Server shows LCK_M_X waits. How do you find the session at the head of the blocking chain and decide whether to kill it?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "blocking",
+      "dmvs",
+      "sp-whoisactive"
+    ],
+    "spokenAnswer": "I do not kill the first blocked session I see. I walk blocking_session_id until I reach a session whose own blocking_session_id is zero. That head blocker is often sleeping, with an open transaction, because a .NET request updated a row and then waited on an HTTP call or never disposed the context. I read the SQL text, the transaction start time, and the application name before I decide. If it is an abandoned SSMS transaction I roll it back. If it is the application, killing it unblocks checkout and the bug is still in the code. I capture the evidence first so the next deploy fixes the transaction boundary.",
+    "explanation": "Timeouts with LCK_M_X or LCK_M_S mean sessions are queued on locks, not on disk. The waiter is the victim of latency. The head blocker is the session that holds the lock and is not itself waiting on another lock.\n\nClarify: which endpoint, whether the spike matches a deploy or a batch job, whether the waits are LCK_M_X, LCK_M_S, or LCK_M_SCH_M, and how long a typical blocked request has been waiting. A schema lock is a different incident from a row lock.\n\nHypotheses: an application transaction is held across a remote call, an explicit BEGIN TRAN in SSMS was never committed, a long scan under locking read committed is holding locks, or lock escalation turned a batch update into a table X lock. A sleeping session with an open transaction is the pattern I expect from EF when the scope outlives the request.\n\nDiagnostics: query sys.dm_exec_requests and follow blocking_session_id to the head. Join sys.dm_exec_sessions for status, host_name, and program_name, and CROSS APPLY sys.dm_exec_sql_text for the batch. sys.dm_tran_locks and sys.dm_tran_session_transactions show the open transaction and the locked resource. sp_WhoIsActive with the blocking-leaders option prints the chain, the wait, and the query in one result and is what I run if it is installed. DBCC OPENTRAN names the oldest open transaction if the chain is unclear. I save the text before anyone kills the session.\n\nFix: if the head is an orphaned manual transaction, roll it back. If it is the application, killing the session releases the locks and the in-flight business transaction is lost, so I only do that to restore service, then I remove the external call from the transaction and make sure the DbContext is disposed. If the head is a legitimate batch scan, I stop the job and add the index or batch the write rather than killing it every night.\n\nPrevention: alerts on blocking longer than a few seconds, a review rule that transactions do not cover HTTP, and READ_COMMITTED_SNAPSHOT only after you accept that it removes S locks and not X locks. Short lock duration beats a bigger lock timeout.",
+    "followUps": [
+      "Which DMV column is the edge of the chain? — blocking_session_id on sys.dm_exec_requests. Walk it until you reach a session that is not blocked.",
+      "Why is the head blocker often sleeping? — It holds an open transaction and is waiting on the client, not on SQL Server, so its request may not even be running.",
+      "Does RCSI clear LCK_M_X between two writers? — No. It removes reader shared locks. Two updates of the same key still block on exclusive locks."
+    ]
+  },
+  {
+    "id": "db-022",
+    "topicId": "databases",
+    "order": 22,
+    "title": "A plan full of key lookups",
+    "prompt": "A customer history page regressed from milliseconds to seconds. How do you confirm a key lookup is the cause and decide what index change to make?",
+    "difficulty": "intermediate",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "key-lookup",
+      "actual-execution-plan",
+      "indexes"
+    ],
+    "spokenAnswer": "I get the actual execution plan for the slow call, not an estimated plan from a rewritten query. I expect a nonclustered seek on CustomerId feeding a nested loop of key lookups into the clustered index, with actual executions in the tens or hundreds of thousands. The lookup's output list is the columns the index does not have. If that list is narrow and this page is hot, I INCLUDE those columns. If the seek is only selective in the estimate and the actual row count is huge, I fix the statistics or the predicate before I widen the index. I compare logical reads before and after on a realistic customer, because a covering index that is almost as wide as the table was not a win.",
+    "explanation": "A duration regression on a point-lookup page is often a plan change, not a code change. The query text can be identical while the operator tree switches from a covering seek to a seek plus lookup, or from a seek to a scan, after a statistics update or an index drop.\n\nClarify: which customer sizes are slow, whether the regression matches a deploy or an index change, the acceptable latency, and whether the select list recently grew. A new column in the SELECT is enough to turn a covering index into a lookup plan.\n\nHypotheses: the nonclustered index on CustomerId no longer covers the select list, the optimizer chose a lookup because it estimated a handful of rows and the customer actually has a huge history, or a residual predicate discards most of the seek. A heap would show RID lookups instead of key lookups, with the same shape.\n\nDiagnostics: capture the actual execution plan from the application call. In SSMS that is the include-actual-plan result, or the plan XML from Query Store if you cannot reproduce safely. Read actual executions on the Key Lookup and the output columns. Compare estimated rows with actual rows on the seek. If they diverge by orders of magnitude, the lookup may be the wrong plan entirely and a scan or a different index would have been chosen with honest statistics. sp_WhoIsActive can show the live plan if the query is running long enough.\n\nFix: INCLUDE the lookup columns on the customer-history index when they are narrow and stable. Drop unused included columns that made a previous index wide. Update statistics if the estimate was the bug, and only then decide. Re-run the actual plan and confirm the lookup operator is gone and logical reads dropped.\n\nPrevention: treat a SELECT list change as an index review. Keep a Query Store check for regressions on the history query. Do not add a covering index per screen until you have counted the write cost on Orders inserts.",
+    "followUps": [
+      "What number tells you the lookup is the problem? — Actual executions on the Key Lookup. Estimated executions alone can hide a skew that only shows up at runtime.",
+      "When do you refuse to INCLUDE the columns? — When they are wide or frequently updated, or when the real bug is an estimate that should have produced a scan.",
+      "What do you capture if you cannot run the query now? — The actual plan already stored for that query in Query Store, including runtime stats from the slow calls."
+    ]
+  },
+  {
+    "id": "db-023",
+    "topicId": "databases",
+    "order": 23,
+    "title": "Parameter sniffing",
+    "prompt": "Why does SQL Server compile one plan for a stored procedure and then reuse it for a parameter value that plan cannot serve?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "parameter-sniffing",
+      "query-optimizer",
+      "query-store"
+    ],
+    "spokenAnswer": "The first execution that compiles the statement supplies the parameter values the optimizer sniffs. It picks a plan for that histogram step and caches it. Later calls reuse the plan even when their values have a completely different cardinality. A seek plus key lookup sniffed from a rare status becomes a disaster for a status that matches most of the table. The reverse also hurts: a scan sniffed from the common value is a waste for the rare value. I confirm it with Query Store by looking at one query with a wide spread of durations, or two plans with different sniffed values. The durable fix is an index or a query shape whose one plan is acceptable for both densities. OPTIMIZE FOR UNKNOWN, a local variable, or RECOMPILE are tools with costs. SQL Server 2022 can keep multiple plans for a skewed predicate, and I still do not treat that as a reason to ignore the skew.",
+    "explanation": "Parameter sniffing is the optimizer doing the right thing with incomplete information. A value is better than the density average when the histogram is skewed, and it is worse when the cached value is not representative. The cache key is the query text plus set options, not the parameter values. One plan slot serves every value.\n\nThe SSMS versus application mystery is often a different cache entry. SSMS and the app frequently differ on ARITHABORT or other SET options, so each sniffs its own first value and each team swears the other is wrong. I compare the set options in the plan XML before I compare the SQL text.\n\nLocal variables and OPTIMIZE FOR UNKNOWN hide the value and use average density. That stabilizes a bad skew and also throws away a good seek when the column is actually selective. OPTIMIZE FOR (@Status = 'Open') pins the plan to one value you name, which is honest only while that value stays the important one. OPTION (RECOMPILE) compiles every execution, which is appropriate for a report procedure called a few times a minute and inappropriate for a checkout procedure called hundreds of times a second. The compile CPU becomes the incident.\n\nSQL Server 2022 parameter-sensitive plan optimization, at compatibility level 160, can build a dispatcher and a small number of variant plans when the statistics show skew. It is automatic and it is bounded. It will not save a predicate that is non-SARGable, and it will not invent an index.\n\nForcing a plan in Query Store stops a regression tonight and freezes a plan that may be wrong after the next data change. I use it as a bridge while the index or the query is fixed, and I unforce it on purpose. The interview answer I want to give is: sniffing is normal, skew is the design problem, and I pick the mitigation based on call frequency and how bad the second-best plan is.",
+    "followUps": [
+      "Why can SSMS and the app get different plans for the same procedure? — Different SET options mean different cache keys, so each sniffs its own first parameter value.",
+      "What does OPTIMIZE FOR UNKNOWN give up? — It uses average density, so a highly selective value no longer gets a seek plan tailored to it.",
+      "When is RECOMPILE the wrong hammer? — When the statement runs so often that compile CPU and plan-cache churn cost more than a slightly suboptimal stable plan."
+    ]
+  },
+  {
+    "id": "db-024",
+    "topicId": "databases",
+    "order": 24,
+    "title": "Stale statistics and bad plans",
+    "prompt": "How do SQL Server statistics go stale on a growing table, and why does an ascending key make the next morning's plan underestimate rows?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "statistics",
+      "cardinality",
+      "query-optimizer"
+    ],
+    "spokenAnswer": "The optimizer does not read the table. It reads a histogram of at most about two hundred steps, plus density. Auto update rebuilds that histogram after enough modifications. On large tables the old threshold was twenty percent plus five hundred rows, which meant a hundred-million-row table could absorb millions of new rows before an update. Compatibility level 130 and later use a sliding threshold, so large tables update sooner, but an ascending key still breaks the histogram. New orders land beyond the highest step. The estimate for today's range falls to one row or to the density guess. The plan is a nested loop and a key lookup sized for one row, and the actual row count is the whole morning's load. I update statistics after the load, often with FULLSCAN on that table, and I compare estimated and actual rows before I add indexes.",
+    "explanation": "A histogram step records a range and how many rows sat in it when the statistics were built. Inserts inside an existing step are roughly absorbed by the modification counter. Inserts past the maximum key are not in any step. The cardinality estimator has a guess for unknown ranges, and that guess is tiny compared with a bulk load of today's orders. The plan compiled at 8 a.m. seeks something it thinks is one row, then loops a lookup once per actual order.\n\nThe modification counter and the auto-update threshold are why this survives a busy night. Trace flag 2371 behavior, dynamic thresholds, is the default from SQL Server 2016. It helps and it does not rewrite the histogram to include keys that did not exist at the last sample. A targeted UPDATE STATISTICS dbo.Orders WITH FULLSCAN at the end of the ETL is predictable. Sampling is usually enough for a normal column and too coarse for a highly skewed status column. FULLSCAN has a cost. I schedule it on the tables whose plans hurt, not on every table in the database.\n\nAUTO_UPDATE_STATISTICS_ASYNC lets the query proceed on the old histogram and refresh in the background. That avoids a stall at compile time and guarantees one more bad plan. I use it when the sync update's compile stall is worse than one bad execution, and I do not use it as a substitute for a post-load job on an ascending fact table.\n\nA statistics update marks dependent plans for recompile. Usually that is what you want. Sometimes the new histogram produces a worse plan than the one you had, which is a Query Store regression, not a reason to turn auto update off. I also distinguish table variables, which have no column stats, from stale stats on a real table. The symptom looks similar and the fix is different.\n\nDBCC SHOW_STATISTICS shows the last updated time and the high key. If the high key is yesterday and the query asks for today, I do not need a longer argument. That is the stale ascending histogram.",
+    "followUps": [
+      "What do you look at in SHOW_STATISTICS? — The last updated date and the highest histogram key. If the key is before the queried range, the estimate is a guess.",
+      "Does compatibility 130 remove the ascending-key problem? — No. It refreshes large tables sooner. It cannot describe rows that were inserted after the last histogram was built.",
+      "Why can a stats update make one query worse? — The new histogram can change plan shape. Query Store is how you see that regression and force the previous plan while you adjust."
+    ]
+  },
+  {
+    "id": "db-025",
+    "topicId": "databases",
+    "order": 25,
+    "title": "What Query Store records",
+    "prompt": "What does SQL Server Query Store persist that the plan cache does not, and how do you use it after a bad deploy without forcing plans forever?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "query-store",
+      "plan-regression",
+      "performance"
+    ],
+    "spokenAnswer": "The plan cache is memory. A restart, a memory pressure eviction, or a statistics update drops the evidence. Query Store writes query text, plans, and runtime stats into the database on a schedule, so after a failover I can still see which plan ran at 2 a.m. and how many CPU milliseconds it used. I use it to find regressions: the same query_id with a new plan_id whose average duration jumped after a compatibility change, an index deploy, or a stats update. Forcing the previous plan is a tactical hold so production recovers while I fix the query or the index. I unforce it once the new plan is actually better, because a forced plan that references a dropped index fails at runtime and because a frozen plan rots as the data grows. I also watch Query Store's own size and capture mode so it does not become the workload.",
+    "explanation": "Query Store separates identity from performance. sys.query_store_query and sys.query_store_query_text identify the statement. sys.query_store_plan stores the XML. sys.query_store_runtime_stats stores duration, CPU, reads, and executions in time intervals. From SQL Server 2017 you also get wait categories per interval. That is enough to answer which statement got worse and which plan was in use, without hoping the cache still holds it.\n\nCapture mode matters. All captures every statement and can be too heavy on an OLTP system that generates unique ad hoc text. Auto lets the engine skip trivial queries. Custom, on newer versions, sets explicit limits. If the store hits its max size it flips to READ_ONLY and you stop collecting, which is a silent monitoring outage. I size the store, set a cleanup policy, and alert when the desired state is not READ_WRITE.\n\nPlan forcing writes a forcing relationship. The optimizer will use that plan shape if it is still valid. If an index the plan needs is gone, forcing fails and you get a failure at compile, which is a page-able incident if you forced a plan and then dropped the index in the same release. I script the unforce with the force. Forcing is not a hint in the application and it survives a restart, which is why it is better than a late-night OPTIMIZE FOR that nobody checks in.\n\nQuery Store does not replace an actual plan you capture on purpose. The stored plan has the estimate and the aggregated runtime. It does not always have the operator-level actual row counts of a single bad execution unless you are on a version that captured them. When I need spills, thread skew, or a single parameter's actual rows, I still run the statement or pull the actual execution plan from a repro.\n\nA compatibility-level upgrade is the moment I want Query Store already on, in READ_WRITE, with a baseline. The engine can use automatic tuning to force the last good plan if you enable it. I treat automatic forcing as a safety net with an owner, not as an unattended configuration nobody reviews.",
+    "followUps": [
+      "Why is the plan cache not enough after a restart? — It is memory only. Query Store persists the plan and the runtime intervals inside the database.",
+      "What happens if a forced plan's index is dropped? — Forcing fails when the plan can no longer be reproduced, and the statement errors until you unforce it.",
+      "When does Query Store become the problem? — When capture mode and max size are left unbounded on a busy ad hoc workload and the store grows until it goes read only."
+    ]
+  },
+  {
+    "id": "db-026",
+    "topicId": "databases",
+    "order": 26,
+    "title": "Actual plans versus estimated plans",
+    "prompt": "What does an actual execution plan tell you that an estimated plan does not, and when is it unsafe to ask for the actual plan?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "actual-execution-plan",
+      "estimated-plan",
+      "cardinality"
+    ],
+    "spokenAnswer": "An estimated plan is the optimizer's guess. SQL Server compiles the statement and does not run it, so you see operators and estimated rows and you see nothing about what the storage engine actually did. An actual execution plan runs the statement and adds actual rows, actual executions, spill warnings, thread distribution, and on current versions the waits for that execution. The gap between estimated and actual rows is the smell of stale stats, a sniffed parameter, or a table variable. I use the estimated plan when the statement is a deploy, a delete I have not bounded, or anything I am not willing to run. I use the actual plan when I can run the read, or when Query Store already captured the runtime of a read that happened in production. I never debug a twenty-minute report from the estimated plan alone if I am allowed to run it.",
+    "explanation": "Display Estimated Execution Plan, or SET SHOWPLAN_XML ON, compiles and stops. Parameters are sniffed if you supply them, but no operator executes, so a spill that would have happened does not, a trigger does not fire, and a function's real cost is a guess. Include Actual Execution Plan, or SET STATISTICS XML ON, is an execution. Side effects happen. A data-changing statement changes data. That is the safety rule.\n\nWhat I read on the actual plan, in order: actual rows versus estimated rows at the thick arrows, actual executions on the inner side of nested loops, warnings for spills to tempdb and for implicit conversions, and the wait stats attached to the plan. A hash join that estimated a thousand rows and actually built a million will spill even though the estimated plan looked calm. A key lookup with fifty estimated executions and two hundred thousand actual executions is the regression. Thread skew on a parallel scan shows up as one thread's actual rows dwarfing the others, which is the CXPACKET story with evidence.\n\nQuery Store sits between the two. It retains the plan shape and aggregated runtime without you running the statement again. It is the right source when the query is a write you do not want to repeat or when the problem was a parameter you do not have. It is weaker on per-operator actual rows unless the version stored them. Live Query Statistics is how I watch a running request without waiting for it to finish, and it is still an actual execution in progress.\n\nI also treat plan guides and hints as something I validate with an actual plan under the sniffed value and under the opposite value. An estimated plan for a single literal proves one compile. Production sends a distribution. The interview point is the discipline: estimated to see the shape safely, actual to see the lie in the estimates, and never click actual on a DELETE you have not wrapped in a transaction you intend to roll back.",
+    "followUps": [
+      "Does an estimated plan run triggers or modify rows? — No. It compiles only. An actual plan executes the batch, including writes and triggers.",
+      "Which mismatch matters most? — Estimated rows versus actual rows, especially on the outer input of a nested loop. That gap explains lookups, spills, and memory grants.",
+      "Where do you look if you must not rerun the query? — Query Store has the plan and the runtime history. It is the actual workload without a second execution."
+    ]
+  },
+  {
+    "id": "db-027",
+    "topicId": "databases",
+    "order": 27,
+    "title": "How to read a deadlock graph",
+    "prompt": "SQL Server returns error 1205 to the API. How do you read a deadlock graph and decide whether the fix is lock order, indexing, or a retry?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "deadlocks",
+      "deadlock-graph",
+      "extended-events"
+    ],
+    "spokenAnswer": "Error 1205 means SQL Server picked a victim and rolled that transaction back. The graph, from the system_health extended events session or from a deadlock trace, shows the processes and the resources in the cycle. I read each process's input buffer to see the statement, then the resource list to see who owned the lock and who waited. A classic graph has two key locks and two sessions, each owning the key the other wants. That is lock order, and the fix is to touch the objects in the same order in every code path. If the resource is a page or an object because a missing index made the statement scan, the fix is the index, not a retry policy. Retry of 1205 is still required, because some deadlocks remain in a concurrent system, but a retry without a lock-order fix just collides again under load. I also check deadlock priority before I blame the victim for being the important transaction. The victim is the one that is cheaper to roll back unless a session volunteered.",
+    "explanation": "A deadlock is a cycle in the wait graph. Lock waits are the common case. Session A holds a lock B needs, and B holds a lock A needs. Neither can finish, so the lock monitor rolls one back with 1205. The other proceeds. The application sees an exception only on the victim.\n\nThe XML has a victim list, a process list, and a resource list. In SSMS the oval with the X is the victim. Each process node carries the hostname, the application name, the isolation level, the log used, and the inputbuf, which is the batch the client sent. For EF that buffer is often the parameterized UPDATE or the procedure call, which is enough to find the code path. The execution stack inside the graph can show the statement when the input buffer is a large batch.\n\nResources tell you the real shape. Two keylocks on two clustered indexes are an order problem. A keylock versus a page lock can be a scan taking broader locks than the other session's seek. An object lock often means escalation. Exchange and parallelism resources mean an intra-query deadlock, which is a different fix: you look at the parallel plan, not at application lock order. Conversion deadlocks show the same session waiting to convert U to X while another session holds a conflicting lock.\n\nI do not start with a server-wide trace flag if system_health already captures xml_deadlock_report, which it does by default on modern instances. I do enable a dedicated extended events session if I need the graphs retained longer than the system_health ring.\n\nFixes in the order I consider them: make every writer take the locks in one global order, shorten the transaction so the overlap window shrinks, add the index that turns a scanning updater into a single-key updater, and set a deadlock priority only when one transaction is explicitly the one you would rather sacrifice. Then add a bounded retry for 1205 in the EF execution strategy. Snapshot isolation removes shared-lock edges from the graph and does not remove two exclusive locks taken in opposite orders.",
+    "followUps": [
+      "Where do you get the graph if nobody was running Profiler? — The system_health extended events session captures xml_deadlock_report by default. That XML is the deadlock graph.",
+      "How is the victim chosen? — The session that costs the least to roll back, unless one session set a lower DEADLOCK_PRIORITY and volunteered.",
+      "Does a retry policy replace a lock-order fix? — No. Retry absorbs rare cycles. Opposite lock order will keep producing 1205s as concurrency rises."
+    ]
+  },
+  {
+    "id": "db-028",
+    "topicId": "databases",
+    "order": 28,
+    "title": "An update escalates to a table lock",
+    "prompt": "A nightly job that sets a flag on two million orders starts blocking every checkout read. How do you confirm lock escalation and change the job?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "lock-escalation",
+      "blocking",
+      "batched-updates"
+    ],
+    "spokenAnswer": "A single UPDATE that touches millions of rows will accumulate locks until SQL Server escalates. Around five thousand locks on one statement and one object, it tries to take a table-level exclusive lock, or a partition lock if escalation is set to auto and the table is partitioned. Once that lock is granted, every reader that needs a shared or intent lock waits, and checkout times out even for rows the job is not touching. I confirm the object lock and the escalation event, then I stop treating the job as one transaction. I update a few thousand rows per commit, under the escalation threshold, with a predicate that does not revisit rows I already changed. If the table is partitioned by date and the job is really a purge, I switch the partition out instead of deleting it row by row.",
+    "explanation": "Escalation exists because lock memory and lock-check cost cannot grow without bound. The threshold people remember, about 5,000 locks acquired on one object by one statement, is the point where SQL Server attempts escalation, and it tries again every 1,250 locks or so. There is also a memory threshold. Escalation is not a moral failure of the engine. It is the engine protecting itself from a statement that was written as one giant transaction.\n\nClarify: whether readers are blocked on the whole Orders table or only on the rows being updated, whether the job is one statement or a loop, and whether the table is partitioned. Also ask if lock escalation was disabled on the table in the past, because that trades blocking for lock-memory pressure.\n\nHypotheses: the update escalated to an object X lock, a delete of old orders did the same, or a schema lock from an index rebuild is being mistaken for escalation. A missing index can make the update scan and lock far more rows than the predicate needs, which both slows the job and makes escalation more likely.\n\nDiagnostics: sys.dm_tran_locks filtered to the orders object. A granted X or IX at the OBJECT level held by the job session, with many waiters, is the signature. sys.dm_exec_requests shows the waiters in LCK_M_S or LCK_M_IS and the blocker as the job. sp_WhoIsActive makes the chain readable. An extended events session on lock_escalation records the object, the escalation level, and the statement while it is happening. I capture one event before I rewrite the job so the postmortem is not a guess.\n\nFix: commit every few thousand rows in a loop that sets the flag in a way the next batch will not select again. Keep the batch under the lock threshold with headroom, because one updated row can take more than one lock. Do not wrap the loop in an outer transaction or the commits are fake. Add the index that lets each batch seek. For a true purge of a date range on a partitioned table, partition switch or a partition truncate is the lock-light answer.\n\nPrevention: code review for unbounded updates, a job template that batches, and LOCK_ESCALATION = AUTO only when the table is partitioned and partition-level locks are an acceptable blast radius. Disabling escalation is a last resort I do not leave on a busy OLTP table.",
+    "followUps": [
+      "At about how many locks does escalation start? — Around 5,000 locks on one object for one statement, then periodically after that, subject to memory pressure.",
+      "Why does batching fail if there is an outer transaction? — The inner commits do not release locks until the outer transaction commits, so the lock count still climbs.",
+      "What lock mode on the object confirms it? — An exclusive lock at OBJECT granularity held by the job, with readers waiting, plus a lock_escalation extended event."
+    ]
+  },
+  {
+    "id": "db-029",
+    "topicId": "databases",
+    "order": 29,
+    "title": "Online index rebuild locks",
+    "prompt": "What locks does an online index rebuild still take, and why can a low-priority wait option matter more than the ONLINE keyword?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "indexes",
+      "online-rebuild",
+      "schema-locks"
+    ],
+    "spokenAnswer": "ONLINE = ON lets readers and writers use the index while a new version is built. It does not mean zero locks. The rebuild takes a short schema-modification lock at the start and another at the end to swap the new index in. If a long report holds a schema-stability lock, the final schema-modification lock waits. While it waits, new queries that also need schema stability queue behind it, so the database looks frozen even though the rebuild has not been granted. WAIT_AT_LOW_PRIORITY tells that final lock to wait without cutting in front of the workload, and then to abort itself or, if you accept it, abort the blockers. Resumable rebuilds let you pause instead of holding the swap over a peak. Online rebuilds are an Enterprise feature, and they are included in Azure SQL. I still schedule them off the peak, and I do not rebuild small indexes whose fragmentation is irrelevant.",
+    "explanation": "The online build maintains the old index and a mapping index so DML during the build is applied to the new structure. That machinery is why online uses more space and more log than an offline rebuild, and why it can run alongside the workload for most of its duration. The swap cannot be fully online. The catalog has to point at the new b-tree, and that metadata change is a schema-modification lock. Schema modification is incompatible with schema stability, and every normal query takes schema stability. The incompatibility is brief when the lock is granted immediately and unbounded when it is not.\n\nThe queueing behavior is the production incident. A session waiting for Sch-M blocks new Sch-S requests even before the Sch-M is granted. One abandoned report and one online rebuild at the end of its work can stall login-heavy OLTP. Offline rebuilds hold the schema lock for the whole operation, which is worse, so online is still the right mode when you must rebuild. The operational control is WAIT_AT_LOW_PRIORITY with MAX_DURATION and ABORT_AFTER_WAIT = SELF for a maintenance window that should give up, or BLOCKERS only when you have explicitly decided that the rebuild outranks the sessions holding Sch-S.\n\nRESUMABLE = ON, available for online rebuilds in supported versions, persists progress. You can PAUSE and RESUME around the business peak. MAXDOP caps the CPU. SORT_IN_TEMPDB moves the sort spill to tempdb, which helps only if tempdb is on storage that can take it. A rebuild updates statistics with a full scan, which is often the more valuable side effect, and you can sometimes update statistics without rebuilding if fragmentation was never the pain.\n\nFill factor is applied at rebuild time. Rebuilding every night to reapply fill factor 70 on an append-only index expands the index for no seek benefit. I rebuild when there is a measured problem: forwarded records, a huge fragmented index that is actually range scanned, or a reorganize that can no longer compact it. Page counts matter. Fragmentation percent on a tiny index does not.",
+    "followUps": [
+      "Which lock at the end of an online rebuild blocks new queries? — Schema modification. While it waits, new schema-stability requests queue behind it.",
+      "What does ABORT_AFTER_WAIT = SELF do? — The rebuild's low-priority schema lock gives up after the timeout instead of stalling the workload.",
+      "Is ONLINE available on every edition? — It is an Enterprise feature and it is available in Azure SQL Database and Managed Instance. Standard on-prem rebuilds are offline unless the version says otherwise."
+    ]
+  },
+  {
+    "id": "db-030",
+    "topicId": "databases",
+    "order": 30,
+    "title": "When a columnstore index fits",
+    "prompt": "When should a SQL Server table be columnstore, and which OLTP patterns make a columnstore the wrong primary structure?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "columnstore",
+      "batch-mode",
+      "analytics"
+    ],
+    "spokenAnswer": "I use a clustered columnstore for a large fact table whose queries scan and aggregate, group, and filter more than they look up one key. Compression is often dramatic, segment elimination skips whole row groups, and batch mode executes aggregates on vectors instead of row by row. I use a nonclustered columnstore on an OLTP table only when a real reporting query scans it and I have measured that the extra write cost is acceptable. I do not columnstore a small config table, and I do not make columnstore the clustered structure of a table whose hot path is a singleton primary-key seek with frequent updates of many columns. Those updates create delete bitmaps and row-group churn. Point lookups stay on a rowstore index. On SQL Server 2019 and later, batch mode can also help a rowstore query, so I do not add a columnstore only to chase batch mode.",
+    "explanation": "Columnstore stores each column in compressed segments, roughly a million rows per row group. A query that needs three columns of a hundred-column fact reads those three segments, not the whole row. Segment elimination uses min and max metadata so a predicate on a sorted date can skip row groups. That is why a date-ordered load matters. A load that scatters dates across every row group disables elimination.\n\nThe write path is the constraint. Inserts land in an open deltastore until the tuple mover compresses a full row group. Deletes set bits in a delete bitmap. Updates are a delete plus an insert. A workload of single-row updates of many columns turns the columnstore into a pile of deleted rows and small deltas, and scans slow down until you reorganize. That is a fine shape for a nightly warehouse load and a poor shape for a shopping-cart line that is updated on every click.\n\nA nonclustered columnstore on a rowstore OLTP table lets analytic queries scan in batch mode while the clustered rowstore serves seeks. It is updated on every write to the included columns, so I add it for a table that is large, read analytically, and not updated on the hot path more than I can afford. Filtered nonclustered columnstores can exclude the hot recent slice if the reporting query does not need it, with the usual filtered-index matching rules.\n\nI look for the pattern in the actual plan: columnstore scan, batch-mode operators, segments eliminated, and a small residual. If the plan is a rowstore seek of one order, columnstore was never going to help that statement. If the table has a few hundred thousand rows, the optimizer may ignore the columnstore and the maintenance cost is wasted. The decision is workload shape, not a belief that column storage is newer and therefore faster.",
+    "followUps": [
+      "What does an update do to a columnstore row? — It is a delete bitmap bit plus a new insert, often into the deltastore. Heavy singleton updates fragment the row groups.",
+      "Why does load order affect scans? — Segment elimination uses per-segment min and max. Dates scattered across every row group cannot be skipped.",
+      "Does batch mode require a columnstore on SQL Server 2019? — No. Batch mode on rowstore can apply. Add a columnstore because the scan shape fits, not only to unlock batch mode."
+    ]
+  },
+  {
+    "id": "db-031",
+    "topicId": "databases",
+    "order": 31,
+    "title": "Lost updates after enabling RCSI",
+    "prompt": "After you enable read committed snapshot, blocking drops and two users saving the same order overwrite each other. How do you confirm that and fix it in EF Core?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "rcsi",
+      "entity-framework",
+      "concurrency"
+    ],
+    "spokenAnswer": "RCSI removed the shared locks that used to make the second reader wait for the first writer's transaction. Both contexts read the same committed order, both change it, and both updates succeed because nothing in the WHERE clause checks that the row is unchanged. I add a rowversion column, map it as an EF concurrency token, and handle DbUpdateConcurrencyException by reloading and telling the user. I do not turn RCSI back off to restore accidental locking. If a specific read-modify-write must be serialized, that transaction takes an update lock on the read or uses snapshot isolation and accepts error 3960. The database option stays on for the rest of the workload.",
+    "explanation": "RCSI changes read committed from short shared locks to statement-level versions. It does not add optimistic conflict detection. Two transactions can read the same Total, add different amounts in memory, and write the totals back. The second write is a legal update of the first writer's committed row. Under locking read committed this often happened to be serialized because the first transaction still held locks while it thought, which is a poor lock to rely on and which disappears the moment the read lock is released or RCSI is enabled.\n\nClarify: whether the database is in READ_COMMITTED_SNAPSHOT or whether the code set SNAPSHOT, whether the entity has a rowversion or a home-grown timestamp, and whether SaveChanges sends the original values in the WHERE clause. Also ask whether both users had the screen open for minutes.\n\nHypotheses: lost updates because there is no concurrency token, a client-side last-write-wins graph that posts every column, or a raw SQL update that ignores the token EF would have sent. A less likely hypothesis is that they enabled snapshot isolation and expected a conflict but the transactions are still read committed.\n\nDiagnostics: during a repro, sys.dm_tran_locks on the two sessions shows exclusive locks for the updates and no shared locks for the reads. That confirms RCSI is in effect. Extended events on rpc_completed or the actual execution plan of the UPDATE shows a WHERE clause on the primary key only. Query Store can hold that update text if you need it after the fact. The EF logs show two SaveChanges of the same OrderId with no RowVersion predicate.\n\nFix: add a rowversion column. In EF Core map it with IsRowVersion so the UPDATE includes AND RowVersion = @original and the SET list assigns the new value the engine generates. Catch DbUpdateConcurrencyException, reload, and surface the conflict. For the one workflow that must lock, use a stored procedure or a query with UPDLOCK, HOLDLOCK inside a short transaction. Do not hold that lock across the UI.\n\nPrevention: concurrency tokens on aggregate roots before you enable RCSI, a test where two contexts load the same row and both save, and a written note that RCSI is not a substitute for optimistic concurrency. Oracle teams hit the same lost-update lesson because Oracle readers never blocked writers either.",
+    "followUps": [
+      "Why did locking read committed appear to prevent this? — The first writer's locks often held the second reader out. That was accidental serialization, and RCSI removes those shared locks.",
+      "What does EF put in the UPDATE once you map a rowversion? — A predicate on the original rowversion, so the second save affects zero rows and throws DbUpdateConcurrencyException.",
+      "When would you use UPDLOCK instead of a token? — When a short transaction must serialize a read-modify-write and telling the user to retry is not acceptable."
+    ]
+  },
+  {
+    "id": "db-032",
+    "topicId": "databases",
+    "order": 32,
+    "title": "tempdb latch contention",
+    "prompt": "How does tempdb allocation-page latch contention differ from IO waits, and what configuration actually reduces it?",
+    "difficulty": "advanced",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "tempdb",
+      "pagelatch",
+      "version-store"
+    ],
+    "spokenAnswer": "PAGELATCH waits in tempdb are CPU-side latches on allocation pages such as PFS and SGAM, not waits for the disk. Many sessions creating temporary objects or allocating version-store pages serialize on those few pages in file 1. PAGEIOLATCH is the wait you see when the page is not in memory and the disk is slow. I do not add memory or faster storage for a pure PAGELATCH_UP storm. I give tempdb multiple equally sized data files so allocations spread out, which SQL Server has done by default since 2016 when you let it. I also look for a long transaction holding the version store open, because that fills tempdb even when the latch picture is calm. The fix for version-store growth is to end the old transaction, not to add files.",
+    "explanation": "Tempdb is a shared scratch database: sorts, hashes, spills, version store for RCSI and snapshot, temp tables, table variables, and TVPs. Allocation of a page updates PFS and, historically, SGAM pages. Those pages are latched exclusively or in update mode for the change. When thousands of short procedures create #temp tables at once, the latch on database id 2, page 1 or 3, becomes the bottleneck. The wait type is PAGELATCH_UP or PAGELATCH_EX. The resource is 2:1:1 style, not a user-database page.\n\nMultiple data files help because each file has its own PFS and GAM. Proportional fill only spreads the work if the files are the same size. One oversized file collects the allocations and the extra files sit idle. SQL Server 2016 and later create multiple files at setup and allocate uniform extents, which is the behavior people used to force with trace flags 1117 and 1118. Adding dozens of files past the core count does not keep helping and makes file management worse. A common ceiling people still use is one file per core up to eight, then measure.\n\nThe version store is the other tempdb incident and it looks different. sys.dm_tran_version_store_space_usage grows, log reuse may show up as nothing related to latches, and queries fail because tempdb is full. sys.dm_tran_active_snapshot_database_transactions shows the transaction whose start time is pinning the versions. RCSI makes this everyone's problem the day a report holds a transaction open for an hour. More files do not clean versions faster.\n\nI separate the waits before I recommend hardware. PAGELATCH plus a tempdb page is allocation structure. PAGEIOLATCH plus high stall milliseconds in sys.dm_io_virtual_file_stats is storage. PAGELATCH on a user table's last page is insert hotspot, often an identity or a sequential key, and tempdb files will not fix it. The interview answer is the split: name the wait, name the page, then choose files, a shorter transaction, or a different clustering key.",
+    "followUps": [
+      "How do you tell PAGELATCH from PAGEIOLATCH? — PAGELATCH is an in-memory page latch. PAGEIOLATCH means the page is being read from or written to storage.",
+      "Why must tempdb files be the same size? — Proportional fill prefers the emptier file. One large file absorbs the allocations and the latch returns.",
+      "What pins the version store? — The oldest snapshot or RCSI transaction that still might need old versions. Ending that transaction lets cleanup run."
+    ]
+  },
+  {
+    "id": "db-033",
+    "topicId": "databases",
+    "order": 33,
+    "title": "Batched updates that commit",
+    "prompt": "Write a batched update that marks old orders archived without escalating to a table lock or holding one transaction open for the whole table.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "batched-updates",
+      "lock-escalation",
+      "t-sql"
+    ],
+    "spokenAnswer": "I update a few thousand rows at a time and commit each batch. The predicate sets ArchiveStatus from 0 to 1 so the next batch does not see the rows I just touched. I keep the batch well under the lock-escalation threshold because each row can take more than one lock. There is no outer transaction around the loop. If there were, the commits would not release anything and the job would escalate anyway. I want an index that seeks the unarchived rows in the date range so each batch does not scan the table and lock rows it is not changing. I stop when @@ROWCOUNT returns zero. If the business needs a restartable job, the flag is the checkpoint: a failure resumes on the rows still set to zero.",
+    "explanation": "Approach: each iteration is its own transaction. UPDATE TOP (4000) is unordered, which is acceptable here because every qualifying row needs the same flag and the flag change removes the row from the predicate. Four thousand stays under the roughly five-thousand-lock escalation attempt with room for the key locks and the index locks an update also takes. If a batch still escalates in testing, I drop the size. I do not chase a magic number copied from a blog without looking at sys.dm_tran_locks during a batch.\n\nThe failure mode I call out in review is a loop wrapped in BEGIN TRAN from an earlier statement, or a TransactionScope in .NET that enlists the connection for the whole call. Then every batch shares one transaction, locks accumulate, and the pattern is theater. The other failure mode is a predicate that the update does not change. Updating a non-filtered column with TOP and no key range will rewrite the same rows forever. A key-range batch, where each step takes the next range of OrderId values, is the safer shape when the column you set is not the column you filter.\n\nLog behavior improves because each transaction can clear from the log after it commits and a log backup or a checkpoint in simple recovery runs. One multi-million-row transaction holds the log active until it ends. Blocking improves because locks release at each commit and readers wait for a batch, not for the whole night. Writers of recent orders are untouched if the index seek limits the locks to old unarchived keys.\n\nI still watch for long triggers. A trigger that runs per updated row can turn a batch of 4,000 into a large nested transaction of its own. If the trigger writes to an audit table, that audit write is inside the batch transaction, which is what I want for atomicity and what I must size for.",
+    "code": "WHILE 1 = 1\nBEGIN\n    BEGIN TRANSACTION;\n\n    UPDATE TOP (4000) dbo.Orders\n    SET ArchiveStatus = 1\n    WHERE ArchiveStatus = 0\n      AND CreatedAt < @Cutoff;\n\n    IF @@ROWCOUNT = 0\n    BEGIN\n        COMMIT TRANSACTION;\n        BREAK;\n    END;\n\n    COMMIT TRANSACTION;\nEND;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why is 4000 safer than 100000? — Escalation is attempted around 5,000 locks per object per statement. A smaller batch releases locks at commit before that happens.",
+      "What bug makes this loop infinite? — A SET list that does not change the rows the WHERE clause matches, so TOP keeps finding the same rows.",
+      "How do you resume after a failure? — Rerun the procedure. Rows already committed with ArchiveStatus = 1 are no longer selected."
+    ]
+  },
+  {
+    "id": "db-034",
+    "topicId": "databases",
+    "order": 34,
+    "title": "Opposite update order deadlock",
+    "prompt": "Show two short transactions that deadlock by updating Orders and Customers in opposite orders, and name the lock pattern you would expect in the graph.",
+    "difficulty": "advanced",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "deadlocks",
+      "lock-order",
+      "t-sql"
+    ],
+    "spokenAnswer": "Session A updates the order first and then the customer. Session B updates the customer first and then the order. Each takes an exclusive key lock on the first row and then waits for the exclusive key lock the other session already holds. SQL Server draws that cycle and returns 1205 to one of them. The deadlock graph shows two keylock resources, one on each clustered index, with crossed owner and waiter edges. The fix is a single order of objects in every code path, including EF, stored procedures, and triggers. A retry helps the victim. It does not remove the cycle. I also keep each transaction to those two statements. If either session calls a payment API between the updates, the window stays open and the deadlock becomes a blocking incident as well.",
+    "explanation": "Bug: the two batches acquire exclusive locks in opposite orders on the same two keys. Run them at the same time, with a delay between the statements if you need the race to be reliable, and one session becomes the deadlock victim. The survivor commits. The victim's transaction is rolled back, including the first update, which is why a client that does not retry leaves the business operation half done only from the user's point of view. The database itself is consistent.\n\nThe graph resources are keylocks when both updates seek the primary key. If one statement has no supporting index and scans, the resource may be a page or a larger range, and more innocent sessions get pulled into the waits. Indexing does not fix opposite order. It only makes the locks narrower so fewer bystanders are hit. The order fix is to decide, for example, that Customers are always updated before Orders, and to enforce that in every repository method that touches both.\n\nTriggers can invert an order you thought was consistent. An update on Orders that fires a trigger updating Customers, while application code updates Customers then Orders, is the same bug with one of the statements hidden. I read the input buffers and I read the execution stack in the graph so the trigger is visible.\n\nIsolation level does not pardon the pattern. Read committed, RCSI, and snapshot all still take exclusive locks to update. Snapshot may also fail with a write conflict if both sessions first read the rows under snapshot, which is a different error and still a failed request. The coding standard is one lock order, short transactions, and a bounded retry for 1205.",
+    "code": "-- Session A\nBEGIN TRANSACTION;\nUPDATE dbo.Orders SET Status = 'Paid' WHERE OrderId = 10;\nUPDATE dbo.Customer SET Balance = Balance - 50 WHERE CustomerId = 5;\nCOMMIT TRANSACTION;\n\n-- Session B\nBEGIN TRANSACTION;\nUPDATE dbo.Customer SET Balance = Balance - 50 WHERE CustomerId = 5;\nUPDATE dbo.Orders SET Status = 'Paid' WHERE OrderId = 10;\nCOMMIT TRANSACTION;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "What does the deadlock graph show for this pair? — Two keylock resources, each owned by one session and waited on by the other, with one session marked as the victim.",
+      "Does RCSI prevent this deadlock? — No. Both statements still need exclusive locks, and RCSI only removed shared locks on readers.",
+      "Where can a trigger recreate the bug? — An Orders trigger that updates Customer fights application code that updates Customer before Orders."
+    ]
+  },
+  {
+    "id": "db-035",
+    "topicId": "databases",
+    "order": 35,
+    "title": "A sniffed plan in Query Store",
+    "prompt": "The same procedure is fast for a rare status and slow for a common one, and SSMS does not match production. How do you prove parameter sniffing and choose a fix?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "parameter-sniffing",
+      "query-store",
+      "actual-execution-plan"
+    ],
+    "spokenAnswer": "I start in Query Store, not in a local SSMS window. I want the query hash production actually runs, the plan that is forced or cached, and the runtime stats split by time interval. A single plan whose duration explodes only for some executions is the sniffing signature, especially if the sniffed parameter in the plan XML is the rare status and the slow calls pass the common one. I then capture an actual execution plan for the common value and compare actual rows with the estimate that was compiled in. SSMS often looks fine because it compiled a different plan under different SET options. I fix the skew with an index or a query that has one decent plan for both densities. I use a forced plan or RECOMPILE only as a bridge, and I match the call rate to the cost of recompiling.",
+    "explanation": "Parameter sniffing incidents are misdiagnosed as random slowness because most calls are fine. The histogram is skewed, the first compile won, and the bad value is the one support keeps pasting into tickets.\n\nClarify: the parameter values for a slow call and a fast call, whether the procedure text changed in the last deploy, the compatibility level, and whether anyone already forced a plan. Ask what SET options the application driver uses. Also ask how often the procedure executes, because that chooses between RECOMPILE and a stable plan.\n\nHypotheses: a sniffed rare value produced a lookup plan that is now reused for a common value, or the reverse. A second hypothesis is two cache entries caused by different SET options, so SSMS and the app are not sharing a plan at all. A third is a statistics update that recompiled onto a worse plan, which looks like sniffing and is a regression you handle in the same store.\n\nDiagnostics: Query Store top resource consumers and the plan comparison for that query_id. Open the plan XML and read ParameterCompiledValue versus ParameterRuntimeValue. If you can run the slow value safely, capture the actual execution plan and read actual rows against estimated rows on the seek. sys.dm_exec_cached_plans plus the plan attributes confirm a set-option mismatch when SSMS disagrees. I save the plan_id before anyone clears the cache. Clearing the cache is not a diagnosis.\n\nFix: if one index makes both the rare and the common predicate cheap enough, add it and unforce any temporary plan. If the densities cannot share a plan, OPTIMIZE FOR a representative value, or OPTION (RECOMPILE) when the procedure is not on the hottest path, or a 2022 parameter-sensitive plan at compatibility 160 if the query shape qualifies. Forcing the fast plan in Query Store is acceptable for the rest of the day and goes on the follow-up list to remove.\n\nPrevention: load tests that call the procedure with both the peak value and the rare value, Query Store regression alerts, and a rule that nobody clears the procedure cache as an operational fix.",
+    "followUps": [
+      "What in the plan XML shows the sniffed value? — ParameterCompiledValue on the parameter list. Compare it with ParameterRuntimeValue for the slow execution.",
+      "Why is clearing the plan cache a bad fix? — The next call sniffs whatever value arrives first, which may be the bad one again, and you destroy every other cached plan.",
+      "When is RECOMPILE acceptable? — When the statement is expensive and infrequent enough that a compile per call is cheaper than a wrong reused plan."
+    ]
+  },
+  {
+    "id": "db-036",
+    "topicId": "databases",
+    "order": 36,
+    "title": "Estimates of one row after a load",
+    "prompt": "The morning dashboard times out after the nightly load of today's orders. Estimated rows are 1 and actual rows are over a million. How do you confirm stale statistics and stop it recurring?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "statistics",
+      "actual-execution-plan",
+      "query-store"
+    ],
+    "spokenAnswer": "The load appended rows past the highest histogram step, so the optimizer's estimate for today's date range collapsed. The plan is a nested loop sized for one row, and the actual execution plan shows the million-row reality, usually with a spill or a key lookup executed far too many times. I confirm the histogram high key is yesterday with DBCC SHOW_STATISTICS, then I update statistics on that table and let the statement recompile. If the new plan is worse I use Query Store to force the previous good plan while I adjust. The recurring fix is to update statistics as a step at the end of the load, not to hope the auto-update threshold fires before the dashboard does.",
+    "explanation": "Ascending keys defeat a histogram that was correct when it was built. Orders created after the last statistics sample sit beyond the max RANGE_HI_KEY. The cardinality estimator does not invent a step for them. A guess of one row is a normal outcome, and every downstream join is sized from that guess.\n\nClarify: whether the timeout started the morning after a large load, which predicate is the date filter, whether auto update statistics is on, and the compatibility level. Ask if anyone rebuilt indexes overnight, because a rebuild updates stats and would point you at a different regression.\n\nHypotheses: stale histogram on the ascending date or identity, a sniffed parameter from an empty range compiled before the load finished, or a table variable of the loaded keys with no column stats. The one-row estimate fits all three. The histogram high key distinguishes them.\n\nDiagnostics: the actual execution plan of the dashboard statement. Place estimated rows next to actual rows on the seek or scan that reads today's orders. DBCC SHOW_STATISTICS on the index being used shows the last update and the high key. Query Store shows the plan change and the duration jump in the interval after the load, which is the evidence you keep after the recompile has already replaced the bad plan. I capture that before I update statistics if I need a before picture.\n\nFix: UPDATE STATISTICS on the table or the specific index. FULLSCAN is justified when sampling misses the skew and the table is the one the business is waiting on. The next execution recompiles. Verify the new actual plan estimates are in the right order of magnitude. If a different plan regresses, force the known good plan in Query Store and schedule a follow-up.\n\nPrevention: a statistics step at the end of the ETL for the tables it appends, owned by the same job that loads them. Async auto update is optional and does not replace that step, because the first queries of the morning would still compile on the old histogram.",
+    "followUps": [
+      "What does the histogram show when this bug is present? — The highest key is before the range the query asks for, and the statistics updated time is before the load.",
+      "Why does the plan choose nested loops? — It believes the outer input is one row, so a loop and a lookup look cheaper than a hash or a merge.",
+      "Does a compatibility level of 130 fix the morning after a load? — It updates large tables more often. It still cannot see rows that arrived after the last sample until something updates statistics."
+    ]
+  },
+  {
+    "id": "db-037",
+    "topicId": "databases",
+    "order": 37,
+    "title": "tempdb PAGELATCH under load",
+    "prompt": "During peak, workers pile up on PAGELATCH_UP and the page address is in database 2. How do you prove it is allocation contention and what do you change first?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "tempdb",
+      "pagelatch",
+      "extended-events"
+    ],
+    "spokenAnswer": "Database id 2 is tempdb. PAGELATCH_UP on page 1 or 3 of a data file is the PFS or SGAM allocation page, so sessions are fighting over who gets the next page, not waiting on disk. I confirm the wait resource in the DMVs and with an extended events latch session before I touch storage. The first change is equally sized tempdb data files so allocations spread, if the instance is still on a single file or on uneven files. I also look for a sudden increase in temp table creation or a version-store explosion, because adding files does nothing for a transaction that has pinned versions for an hour. I do not restart SQL Server to clear tempdb as the fix. That drops the buffer pool and turns a latch problem into an IO problem.",
+    "explanation": "Latch waits on allocation bitmaps show up on busy OLTP systems that create and drop temporary objects, spill sorts, or allocate row versions. The wait type is the tell. PAGEIOLATCH would send me to disk latency. PAGELATCH on a user database last page would send me to an insert hotspot. PAGELATCH in tempdb on the known allocation pages is this scenario.\n\nClarify: whether the waits are PAGELATCH_UP or EX, the exact page in the wait resource, whether tempdb has one data file or several, whether those files are the same size, and whether RCSI was enabled recently. Ask what changed at peak: a deploy that started using table variables or temp tables per request is a common trigger.\n\nHypotheses: too few tempdb files, files of unequal size so one file takes the allocations, a burst of #temp creation, or version-store allocations from RCSI under a long reader. A heavy spill from a bad memory grant can contribute. I keep those separate because the fixes differ.\n\nDiagnostics: sys.dm_os_waiting_tasks and sys.dm_exec_requests filtered to wait_type like PAGELATCH% and database id 2. sp_WhoIsActive shows tempdb allocations per session so you can see who is creating the objects. An extended events session on sqlserver.latch_suspend_end, filtered to database 2, records the page and the duration without a permanent trace. sys.dm_db_file_space_usage and the version-store DMV split free space, user objects, and version store. I want that split before I add files.\n\nFix: if the files are uneven or singular, add equally sized files and grow them together. If one session holds an ancient snapshot transaction, end it so version cleanup can run. If the application creates a temp table per call on a hot path, change that path. Reorganize the workload before you chase trace flags that modern SQL Server already implements by default.\n\nPrevention: tempdb file count and equal size in the instance build, an alert on PAGELATCH in database 2, and a capacity check of the version store when RCSI is turned on. Review code that uses SELECT INTO or indexing temp tables inside per-request procedures.",
+    "followUps": [
+      "Which page numbers are the allocation bitmaps? — PFS is page 1, GAM is page 2, SGAM is page 3, repeated at intervals. Database id 2 means tempdb.",
+      "Why can unequal files undo the fix? — Proportional fill sends new allocations to the file with more free space, so the big file keeps the latch.",
+      "What wait would mean the disk is the problem instead? — PAGEIOLATCH, with high stall time in sys.dm_io_virtual_file_stats. PAGELATCH means the page is already in memory."
+    ]
+  },
+  {
+    "id": "db-038",
+    "topicId": "databases",
+    "order": 38,
+    "title": "Online rebuild blocks the API",
+    "prompt": "An online clustered index rebuild of Orders was supposed to be safe during the day, and now every API call is stuck. How do you explain the block and get out of it?",
+    "difficulty": "advanced",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "online-rebuild",
+      "schema-locks",
+      "sp-whoisactive"
+    ],
+    "spokenAnswer": "Online does not remove the schema-modification lock at the end of the rebuild. A long reader still holds schema stability, the rebuild waits for schema modification, and every new query queues behind that waiter. The API is stuck on a lock the rebuild does not even hold yet. I identify that chain with sp_WhoIsActive or the requests DMV, then I either let a low-priority wait abort the rebuild or I stop the abandoned reader if it is safe. Next time the rebuild uses WAIT_AT_LOW_PRIORITY and a resumable rebuild so we can pause it. I also ask whether this index was large enough to be worth rebuilding at all.",
+    "explanation": "This is the standard online-rebuild outage. The build phase really does allow DML. The cutover does not. Sch-M is incompatible with Sch-S, and a session that is waiting to acquire Sch-M blocks new Sch-S requests. The queue looks like the whole server stopped, and the natural reaction, killing random API sessions, does not release the lock the abandoned report is holding.\n\nClarify: whether the rebuild was specified ONLINE, whether it is resumable, how long it has been running, and whether a reporting session or an open transaction started before it. Ask which edition you are on only if you are unsure the ONLINE keyword was legal. Confirm the wait type is LCK_M_SCH_M or LCK_M_SCH_S and not PAGEIOLATCH.\n\nHypotheses: the final schema lock is queued behind a long schema-stability holder, the rebuild was actually offline and has held Sch-M the whole time, or a different DDL statement is the blocker and the rebuild is a bystander. The resource subtype in the lock DMV distinguishes schema locks from data locks.\n\nDiagnostics: sys.dm_exec_requests shows the rebuild session, its wait_type, and blocking_session_id. sys.dm_tran_locks with resource_type DATABASE or OBJECT and request_mode like SCH% shows who holds Sch-S and who waits for Sch-M. sp_WhoIsActive prints the blocker, the SQL text, and the duration in one view, which is what I want while the API is down. I capture the head blocker's host and program name before ending it.\n\nFix: if the holder is an abandoned report or SSMS tab, kill that session so the swap can finish in milliseconds. If the rebuild should not win, and it was started with low-priority wait, let it abort itself. If it was not, stopping the rebuild rolls back its work unless it is resumable and you can pause it. After service is back, reschedule with ONLINE = ON, RESUMABLE = ON, and WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF).\n\nPrevention: maintenance that can abort itself, a ban on daytime rebuilds of large indexes unless the low-priority clause is present, and a rule that fragmentation percent alone does not schedule a rebuild. Measure the scan you think you are helping.",
+    "followUps": [
+      "Why do new queries block before the schema lock is granted? — A waiting schema-modification request queues later schema-stability requests behind it.",
+      "What clause lets the rebuild give up instead of stalling the API? — WAIT_AT_LOW_PRIORITY with ABORT_AFTER_WAIT = SELF and a max duration.",
+      "How do you avoid losing hours of rebuild work? — Start it RESUMABLE = ON so you can pause and resume instead of cancelling an offline-style rollback."
+    ]
+  },
+  {
+    "id": "db-039",
+    "topicId": "databases",
+    "order": 39,
+    "title": "Partition switch mechanics",
+    "prompt": "How does ALTER TABLE SWITCH move a large slice of data without copying it, and which constraints make a switch fail on a real Orders table?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "partitioning",
+      "partition-switch",
+      "data-loading"
+    ],
+    "spokenAnswer": "Switch is a metadata operation. SQL Server repoints the allocation of a partition, or of a whole staging table, at the target partition. The rows are not copied and the log does not record each row. It is fast and it still takes a short schema-modification lock, so I keep the transaction to the switch itself. The staging table must match the target exactly: columns, nullability, indexes, and filegroup of that partition. The destination partition must be empty. A trusted check constraint has to prove the staging rows belong in that partition. Indexes must be aligned, which means the partitioning column is part of every unique index. Foreign keys are the usual production failure. A table that is referenced by a foreign key, or that has one the staging table does not match, will not switch. I design the partitioned fact so inbound foreign keys are not the thing standing in front of the nightly slice load.",
+    "explanation": "Partitioning is not primarily a query-performance feature. It is a data-management feature. The win is loading a new month into an empty staging table with ordinary inserts, building its indexes there, and switching it in, or switching an old month out and truncating the staging table instead of deleting millions of rows under escalation. Queries benefit when they can eliminate partitions, and they do not benefit just because the table has a partition scheme the predicate does not match.\n\nAlignment is the rule people skip. Every index, including the clustered index and every unique nonclustered index, must include the partitioning column so each index is partitioned the same way. A unique index on OrderNumber alone cannot be aligned on a scheme partitioned by OrderDate, because uniqueness would have to be checked across partitions. You add OrderDate to the unique key, or you stop partitioning that table. That data-model compromise is often why partitioning is the wrong tool for an OLTP orders table whose uniqueness is not date-scoped.\n\nThe check constraint on the staging table must be trusted, enabled, and tight enough that every row falls inside the target partition's range. An untrusted constraint, or a constraint the optimizer cannot prove, fails the switch. The target side must contain no rows for that partition. Identity columns, computed columns, and indexes have to match on both sides. Filegroups have to match the partition you are switching. The operation is then a catalog change.\n\nForeign keys break the pattern more often than filegroups. SQL Server will not let you switch in a way that bypasses referential checks. If child tables reference Orders, you cannot treat Orders as a slice you swap. Teams disable the foreign key to get the switch through, which is how orphans arrive. I would rather partition an append-only ledger that nothing references, and keep the OLTP Orders table unpartitioned and purged by batched deletes or by a retention design that does not need a switch.\n\nThe schema lock is short only when the switch is short. Do the bulk load into staging first, outside the lock. Then begin a transaction, switch, and commit. Do not build the index while holding an open transaction that also locks the live table.",
+    "followUps": [
+      "Does switch copy rows into the log? — No. It updates metadata so the partition's pages belong to the other table. The load into staging is what logged the rows.",
+      "Why must the partitioning column sit in every unique index? — Otherwise the index is not aligned, and a unique key would have to be validated across partitions at switch time.",
+      "What is the usual foreign-key failure? — The live table is referenced by a child table, so SQL Server refuses a switch that would skip the referential check."
+    ]
+  },
+  {
+    "id": "db-040",
+    "topicId": "databases",
+    "order": 40,
+    "title": "Expand and contract a hot table",
+    "prompt": "Checkout must stay up while we add DiscountCode to a 180 million row Orders table and backfill it from a pricing rules table. How do you expand and then contract the schema across a rolling API deploy?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "schema-change",
+      "expand-contract",
+      "batched-updates"
+    ],
+    "spokenAnswer": "I split the change into an expand release and a later contract release so old and new API instances can run together. Expand adds DiscountCode as a nullable column, deploys code that writes the code on new orders and still tolerates null, and backfills old rows in committed batches. I build any new index online, not inside the same transaction as the data change. Contract happens only after every instance writes the column and the backfill has no nulls left. Making the column non-nullable is the step that can scan and take a schema lock, so I treat it as its own change window or I enforce the rule with the application and a trusted check that I validate when traffic allows. I never ship a single migration that adds a computed non-null column, backfills 180 million rows, and drops the old shape while rolling servers are still on the previous binary.",
+    "explanation": "A rolling deploy means two schemas of the application are live at once. The database has to be readable and writable by both. That is the expand/contract rule. Expand is purely additive. Contract removes or tightens only after the old binary is gone.\n\nClarify: whether DiscountCode is the same value for every old row or is derived per order from the rules table, whether checkout inserts Orders directly or through a procedure, how long old instances stay in rotation, and whether the table is replicated or an availability-group primary. A constant default and a per-row backfill are different operations.\n\nHypotheses: an in-place ALTER that rewrites the table will request a schema-modification lock and block checkout, a single backfill transaction will escalate and fill the log, or a new non-null column without a default will break the old insert path immediately. A metadata-only add can still be unsafe if the application assumes the column cannot be null.\n\nDiagnostics: if a migration is already blocking, sys.dm_exec_requests and sys.dm_tran_locks show Sch-M waited on by the checkout sessions. sp_WhoIsActive identifies the alter session. Extended events on lock_escalation or the blocked-process report shows whether the damage is the backfill rather than the catalog change. I stop that session if it is an unbounded update and I keep the additive column if it is already in place.\n\nFix: add the nullable column. On current SQL Server a nullable add is a catalog change, and a non-null column with a constant default is metadata-only for many scalar types, with the value materialized on later updates. A backfill that computes a code per row is not metadata-only. Run it as a batched update that commits every few thousand rows, driven by the pricing rules, and throttled so the log and the replicas keep up. Deploy API code that writes DiscountCode and treats null as not-yet-migrated. Build the supporting index with ONLINE = ON and a low-priority wait. Only in the next release, with no old instances left and a proven zero-null count, tighten the column. ALTER COLUMN to NOT NULL can still scan and hold a schema lock, so I put that tighten step in a window or I leave the column nullable and enforce it with a check constraint I validate deliberately.\n\nPrevention: migrations reviewed as expand then contract, a ban on size-of-data alters in the daytime pipeline, and a batch-job template for backfills. The application compatibility window is one release, and the database change is boring on purpose.",
+    "followUps": [
+      "Why is a nullable add safer than NOT NULL with a computed backfill? — The nullable add is a catalog change. A per-row computed backfill rewrites data and will block if you run it as one statement.",
+      "When can the old API instances be retired relative to the contract? — Only after every instance writes DiscountCode. Tightening or dropping the old shape before that breaks the rolling deploy.",
+      "What lock do you watch for if someone runs the alter anyway? — Schema modification, visible as LCK_M_SCH_M waiters behind the migration session in the requests DMV."
+    ]
+  },
+  {
+    "id": "db-041",
+    "topicId": "databases",
+    "order": 41,
+    "title": "Foreign key cascade deletes",
+    "prompt": "Why is ON DELETE CASCADE dangerous on a Customer to Orders to Lines chain, and how does that interact with EF Core's delete behavior?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "foreign-keys",
+      "cascade-delete",
+      "entity-framework"
+    ],
+    "spokenAnswer": "ON DELETE CASCADE makes a delete of one customer delete every order, every line, and every downstream row in the same transaction. A support tool that removes a test customer can lock and log millions of rows, escalate, and deadlock checkout. SQL Server also refuses two cascade paths to the same table, so the model breaks the moment a second relationship is added. EF Core's default for a required relationship is cascade as well, and it may cascade in memory even when the database is set to restrict, which means SaveChanges issues the child deletes itself. I use restrict or no action on large aggregate roots, and I delete explicitly from the leaves in batches. Cascade is acceptable for a true composition that is small and private, such as a row and its handful of owned children, and I still do not cascade from a customer.",
+    "explanation": "A foreign key is a constraint first and a convenience second. Cascade delete is a server-side trigger-like action that runs inside the caller's transaction. It is invisible in the application SQL text. The lock and log cost are not invisible. Deleting a parent walks every child index, takes exclusive locks, and writes the log. If those children have their own cascade, the walk continues. Lock escalation on the biggest child table blocks readers of unrelated rows. A single accidental delete is a production incident with a business-data outcome, not just a lock timeout.\n\nSQL Server's multiple-cascade-path rule stops cycles and diamonds: you cannot declare two cascading relationships that reach the same table by different routes. People then turn one path into a trigger, which hides the same cost and adds an order dependency. I would rather the delete be an explicit procedure that names each table.\n\nON UPDATE CASCADE is the partner smell. It exists so a mutable natural key can change and push the new value into every child. Surrogate keys should not change. If a business code must change, update the code column that is not the primary key. Cascading an update rewrites child indexes and is a wide locking event for a rename.\n\nEF Core adds a second cascade. DeleteBehavior.Cascade on a required relationship is the convention. Depending on whether the children are loaded, EF either lets the database cascade or it fixes up the graph and sends deletes for loaded children. ClientSetNull and ClientCascade do their work in the tracker and can disagree with the database constraint. The bug I have seen is a web request that deletes a customer entity, EF loads or stubs the orders, and SaveChanges deletes far more than the screen showed because the database cascade continued past what EF had loaded. The review rule is to set an explicit delete behavior on every relationship that crosses an aggregate, and to make the database and the model match. Restrict in the database plus an application service that deletes in batches is the shape I defend for Orders.\n\nSoft delete avoids the cascade and creates its own problem: every query must filter the flag, and unique indexes must be filtered or they block reuse. I mention it as a product decision, not as a free replacement. If the requirement is a hard delete of a small owned graph, cascade is fine and I test the row counts.",
+    "followUps": [
+      "Why can one customer delete block checkout? — The cascade deletes child rows in the same transaction, escalates locks on the large child table, and waits out every reader of that table.",
+      "What does SQL Server do with two cascade paths to one table? — It rejects the schema. You cannot have two cascading relationships that reach the same table.",
+      "How can EF delete children the database would have restricted? — If the children are tracked, client cascade issues DELETE statements itself even when you thought only the database defined the rule."
+    ]
+  },
+  {
+    "id": "db-042",
+    "topicId": "databases",
+    "order": 42,
+    "title": "VLFs and transaction log growth",
+    "prompt": "What are virtual log files, how do tiny autogrowth settings create too many of them, and how does that show up as log and recovery pain?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "vlf",
+      "transaction-log",
+      "recovery"
+    ],
+    "spokenAnswer": "The transaction log is a sequence of virtual log files. SQL Server truncates and recovers at VLF granularity. If the log grew a megabyte at a time, or by ten percent from a tiny base, you can end up with thousands of small VLFs. Recovery, rollback, log backup, and availability-group redo all walk those VLFs and get slow. A handful of enormous VLFs is the other extreme: an active huge VLF cannot be truncated, so the log cannot reuse space and keeps growing. I look at sys.dm_db_log_info, pre-size the log, and grow it in chunks of a few hundred megabytes to a gigabyte, not by percentage. Instant file initialization does not apply to the log. Growth zeroes the new file and stalls commits. In full recovery the log only truncates on a log backup, so a stopped log-backup job with log_reuse_wait_desc of LOG_BACKUP fills the disk even when the VLF layout is healthy.",
+    "explanation": "A VLF is the unit of the log's internal linked structure. When a growth happens, SQL Server adds one or more VLFs whose size depends on the growth increment. The old algorithm created many small VLFs for small growth sizes. Thousands of them make the log metadata expensive to scan. Database startup and crash recovery read VLF headers. A restore of a log chain and a rollback of a large transaction do too. The symptom is a database that takes minutes to come online after a restart, or log backups that crawl, on a log that is not even that large in gigabytes.\n\nVery large VLFs come from a single huge growth or from a percentage growth that has become enormous. Log truncation can only mark an inactive VLF reusable. If the active portion of the log sits inside a 64 GB VLF, that whole VLF stays active and the file cannot shrink or reuse it. Percentage autogrowth is how you get there by accident, and it also makes each growth event longer than the last.\n\nGrowth itself is a stall. Data files can skip zeroing when instant file initialization is on. Log files cannot, because SQL Server must zero log blocks to guarantee recovery. A commit that needs a new VLF waits while the file is zeroed. That shows up beside WRITELOG. Pre-sizing the log to the high-water mark of a normal week removes those events. I still leave autogrowth on, as a safety net, in a fixed modest chunk, and I alert on it. An autogrowth event should be an incident, not a heartbeat.\n\nRecovery model decides reuse. In simple recovery a checkpoint can truncate inactive VLFs. In full or bulk-logged recovery only a log backup does, after the records are no longer needed by replication, an availability replica, or an open transaction. log_reuse_wait_desc tells you which of those is holding the log. ACTIVE_TRANSACTION means a session is still open. LOG_BACKUP means you are overdue for a backup. AVAILABILITY_REPLICA means a secondary is behind. Adding a VLF or shrinking the log does not fix any of those. Shrinking the log to zero and letting it grow back in tiny steps is how the many-VLF problem is recreated after someone tried to fix disk space.\n\nsys.dm_db_log_info returns one row per VLF on modern SQL Server. DBCC LOGINFO is the older view. I count the rows and I look at the size column. Hundreds is a number I will schedule a maintenance window to correct by growing to a clean layout. Tens of thousands is something I fix before the next failover.",
+    "followUps": [
+      "Why doesn't instant file initialization speed up log growth? — Log blocks must be zeroed so recovery can trust them. Data files can skip that zeroing. Log files cannot.",
+      "What does log_reuse_wait_desc LOG_BACKUP mean? — The database is in full or bulk-logged recovery and the log cannot truncate until a log backup runs.",
+      "Why is shrinking the log to its minimum a bad cleanup? — It returns, and the next growths recreate a long chain of small VLFs. Pre-size it to the working size instead."
+    ]
+  },
+  {
+    "id": "db-043",
+    "topicId": "databases",
+    "order": 43,
+    "title": "Point-in-time restore of Orders",
+    "prompt": "A bad update to Orders committed at 14:12. The business wants the data as it was at 14:10. How do you recover without destroying the current database?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "point-in-time-restore",
+      "backups",
+      "recovery"
+    ],
+    "spokenAnswer": "I restore to a new database name on the side, stopped at 14:10, and I leave production where it is. Point-in-time restore needs the full recovery model, a full backup, any differential I plan to use, and every log backup from that base through a log backup that contains 14:12. If the log tail is still on the damaged server and I need transactions after the last log backup, I take a tail-log backup first. I do not need that tail if production is still up and I am only borrowing yesterday's rows. I restore the full and the logs WITH NORECOVERY, and I put STOPAT on the last log restore, then RECOVERY. I check the rows, and I write a script that copies the corrected Orders back. I never restore with replace over the live database to fix one table.",
+    "explanation": "Point-in-time restore replays the log until a timestamp and then undoes the rest of that log backup's transactions. It is a database-level operation. You cannot STOPAT a single table inside the live files. The safe pattern is a second database, often on another instance, restored with MOVE so the files do not collide.\n\nClarify: the recovery model, the exact time the bad transaction committed, whether later good transactions must be kept, and how large the full backup is relative to the time you have. Ask who will reconcile rows that changed again after 14:12. Also ask whether the bad statement is still in Query Store, because you want that evidence before anyone cycles the plan cache.\n\nHypotheses: the database is in full recovery and the log chain is intact, the database is in simple recovery and the best you can do is the last full or differential, or a log backup job is broken and the chain stops before 14:10. A minimally logged operation under bulk-logged recovery can also block a point-in-time restore across that interval. I treat full recovery plus continuous log backups as the assumption I verify, not the assumption I skip.\n\nDiagnostics: query msdb.dbo.backupset and backupmediafamily for the full, differential, and log records and confirm there is no gap in the log sequence. RESTORE HEADERONLY on the files you will use shows first and last log times. If the bad statement must be understood, capture it from Query Store or from the actual execution plan in the cache before the restore work distracts the instance. DMVs of the live requests tell you whether the bad session is still open. If it is, the first move is to stop it, not to start a restore.\n\nFix: restore the full backup WITH NORECOVERY and MOVE. Restore the differential the same way if you are using one. Restore log backups in order WITH NORECOVERY until the backup that spans 14:10, and restore that one WITH STOPAT = 'the timestamp', RECOVERY. If you were restoring onto a damaged production instance and needed the tail, BACKUP LOG ... WITH NORECOVERY would be the first step, and that takes production offline. That is not this case if production is serving and you are building a side copy. Then diff the side database against production for the affected keys and apply a reviewed correction script.\n\nPrevention: log backups frequent enough for the recovery-point objective, a restore test that is actually run, and alerts when the log chain breaks. A change window for unbounded updates, with a transaction the operator can roll back, is how this class of ticket stays a rollback instead of a restore.",
+    "followUps": [
+      "Can you point-in-time restore one table in the live database? — No. STOPAT restores the whole database to that time. Restore aside and copy the rows back.",
+      "What do you lose in the simple recovery model? — Log backups do not exist, so you can restore only the last full or differential, not 14:10.",
+      "When do you take a tail-log backup? — When you must preserve the log past the last log backup and you are willing to take that database offline with NORECOVERY."
+    ]
+  },
+  {
+    "id": "db-044",
+    "topicId": "databases",
+    "order": 44,
+    "title": "Read the main wait types",
+    "prompt": "How do you interpret PAGEIOLATCH, WRITELOG, LCK_M_*, and CXPACKET, and which of them is a symptom you should not tune directly?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "wait-stats",
+      "pageiolatch",
+      "writelog",
+      "cxpacket"
+    ],
+    "spokenAnswer": "I sample sys.dm_os_wait_stats twice and subtract, because the DMV is cumulative since startup. PAGEIOLATCH means a page is not in the buffer pool and the session is waiting for the read. If disk latency is low, the query is simply reading too many pages. If latency is high, storage is slow. WRITELOG means a commit is waiting for the log flush. I look at log-disk latency, tiny transactions, autogrowth, and synchronous replicas before I blame the query CPU. LCK_M_ waits are blocking. The suffix is the mode requested, so LCK_M_SCH_M is a schema lock and LCK_M_X is data. I follow the blocking chain, I do not add MAXDOP for a lock wait. CXPACKET is a parallel worker waiting at an exchange. On current SQL Server the benign consumer wait is CXCONSUMER, and CXPACKET plus skewed actual rows means the plan is unbalanced. I fix the skew or the scan. I do not set MAXDOP to 1 for the instance because CXPACKET was at the top of an unsorted list.",
+    "explanation": "Wait stats are a queue, not a verdict. A session can only show one wait at a time, and the top wait is whatever it spent time on, which may be the consequence of a bad plan rather than the root cause. Deltas matter because a server that has been up for ninety days still carries a checkpoint storm from the first week. I also ignore idle and benign waits: SLEEP_TASK variants, WAITFOR, broker idle, and similar background noise. They should not drive a configuration change.\n\nPAGEIOLATCH_SH is the common read. PAGEIOLATCH_EX appears when a page is being written or first allocated into the pool. Pair the wait with sys.dm_io_virtual_file_stats. Stall milliseconds divided by reads is the latency. A few milliseconds and a huge read count means the plan is scanning. Tens of milliseconds means the path to that file is slow or overloaded. A restart clears the buffer pool and manufactures PAGEIOLATCH, so I never restart to make a query faster.\n\nWRITELOG is the log flush at commit. Many single-row autocommit inserts, a slow log volume, a growth event zeroing a new VLF, and HADR_SYNC_COMMIT on a synchronous replica are the usual causes. Delayed durability reduces WRITELOG only by accepting loss of the last commits, which is a business decision. Batching the inserts into one transaction reduces the flushes without that loss. I do not move tempdb to chase WRITELOG. The user database log file is the file that matters.\n\nLCK_M_S, LCK_M_X, LCK_M_U, LCK_M_IS, LCK_M_SCH_S, and LCK_M_SCH_M name the mode the waiter wants. The holder is in sys.dm_exec_requests.blocking_session_id. An index can shorten a lock if the holder is scanning for lack of an index. An index does not help if the holder is sleeping with an open transaction. The wait type tells you to go look at locks, not at CPU.\n\nCXPACKET and CXCONSUMER split the old CXPACKET bucket. Consumers waiting for producers are ordinary parallelism. CXPACKET with one parallel thread doing almost all the rows, visible in the actual plan, is skew: stale stats, a skewed join key, or a parallel scan of a table that should have been seeked. Cost threshold for parallelism at the default of 5 lets small OLTP queries go parallel and add exchange overhead. Raising it is a considered OLTP change I measure, not a reflex. The reflex I refuse is MAXDOP 1 at the server to make the waits list look tidy.",
+    "followUps": [
+      "Why do you delta wait stats? — sys.dm_os_wait_stats accumulates from startup. A single sample blames an old incident that is not happening now.",
+      "How do you tell a missing index from a slow disk for PAGEIOLATCH? — File stats stall time. Low latency and huge read counts is a plan problem. High latency is storage.",
+      "What is the modern split of the old CXPACKET wait? — CXCONSUMER is the normal consumer wait. CXPACKET is the one you correlate with skew in the actual plan."
+    ]
+  },
+  {
+    "id": "db-045",
+    "topicId": "databases",
+    "order": 45,
+    "title": "Connection pool exhaustion",
+    "prompt": "The API throws a timeout waiting for a connection from the pool while SQL Server CPU is low. What is the pool, and what exhausts it?",
+    "difficulty": "expert",
+    "type": "conceptual",
+    "tags": [
+      "sql-server",
+      "connection-pool",
+      "ado-net",
+      "entity-framework"
+    ],
+    "spokenAnswer": "The ADO.NET pool is client-side and keyed by the exact connection string. The default maximum is 100 connections per pool. Exhaustion means the app leaked connections or is holding them so long that a hundred are busy and the next Open waits until the connection timeout. The SQL error is not a command timeout. The server may be almost idle, with a hundred sleeping sessions from that host. Typical leaks are a DbContext that is not disposed, a transaction held across an HTTP call, a singleton context shared across requests, and connection-string fragmentation where each tenant gets its own pool because a value in the string changes. I fix the leak before I raise Max Pool Size. Raising the cap moves the accident from the app timeout to hundreds of sleeping sessions on SQL Server. Dispose with await using, and keep transactions off the network.",
+    "explanation": "SqlClient pools connections because opening a TCP session and logging in is expensive. When you Close or Dispose, the physical connection returns to the pool. When you abandon it, it stays associated with the leaked handle until garbage collection and finalization, which is far too late under load, and it may stay checked out for the life of a forgotten transaction. The pool then hits Max Pool Size and Open blocks for the connection timeout, whose message says the timeout elapsed while obtaining a connection from the pool. A command timeout says the query ran and did not finish. I want the team to read which timeout they have, because the fixes are different.\n\nThe server-side picture is sleeping sessions. sys.dm_exec_sessions for that host_name and program_name counts toward the pool. open_transaction_count greater than zero on a sleeping session is a leaked transaction, not an idle pooled connection that is harmless. A healthy pool keeps connections logged in and sleeping between requests. That is normal. A pool at the cap with growing request latency is not.\n\nFragmentation multiplies pools. Application Name, user id, and even a whitespace difference create another pool, each allowed to grow to the max. Embedding a tenant id in the connection string looks like isolation and behaves like a cap per tenant plus a login storm. Pass the tenant as a parameter. EF Core's AddDbContext with a scoped lifetime disposes at the end of the request if the pipeline completes. A captive dependency, a context stored on a singleton, or a parallel task that uses the request context after the request ended breaks that. Fire-and-forget work that captures a context is a classic leak.\n\nTransactionScope and an explicit transaction that spans HttpClient.Send hold one connection for the whole remote call. Under concurrency that is enough to pin every connection in the pool while SQL Server waits. The fix is to commit before the call, or to use the outbox pattern so the database work is a short transaction and the HTTP work happens later. Enabling retry execution strategies without fixing hold time makes a timeout consume more connections, not fewer.\n\nI measure NumberOfPooledConnections and NumberOfActiveConnections from the ADO.NET performance counters, or the equivalent metrics in the hosting platform, next to the SQL session count. Those two numbers should tell the same story. If the app says 100 pooled and SQL says 100 sessions from that node, the pool is the bottleneck and the query plan is not.",
+    "followUps": [
+      "How do you tell a pool timeout from a command timeout? — The pool message says it could not obtain a connection from the pool. A command timeout says the command ran and exceeded its CommandTimeout.",
+      "Why is raising Max Pool Size not the first fix? — It allows more leaked or long-held sessions onto SQL Server and hides the connection that was never disposed.",
+      "What causes a pool per tenant? — A connection string that differs by tenant. Each exact string gets its own pool with its own cap."
+    ]
+  },
+  {
+    "id": "db-046",
+    "topicId": "databases",
+    "order": 46,
+    "title": "Deadlock from SaveChanges order",
+    "prompt": "Two EF Core endpoints deadlock: one saves an Order then a Customer inside one transaction, and the other saves the Customer then the Order. How do you prove it and stop it?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "deadlocks",
+      "entity-framework",
+      "deadlock-graph"
+    ],
+    "spokenAnswer": "Each SaveChanges, or each update inside one explicit transaction, takes an exclusive key lock and holds it until commit. The two requests take those locks in opposite orders, the deadlock graph shows the crossed key locks, and one request gets 1205. I read the input buffers to match them to the two endpoints. The fix is one order for those two aggregates in every path, including background jobs and any trigger that writes the other table. I add a retry for 1205 with EnableRetryOnFailure so a rare leftover cycle does not become a 500, and I do not treat the retry as the design. I also pull any HTTP call out of that transaction so the locks are not held while a payment provider responds.",
+    "explanation": "EF Core does not document a user-visible lock order. Inside one SaveChanges it orders commands from the model, and two different methods can still emit Customer and Order updates in different sequences when they call SaveChanges twice, use ExecuteUpdate, or call stored procedures. An explicit BeginTransaction or a TransactionScope around both saves is what keeps the first lock alive until the second statement. Without that outer transaction each SaveChanges would commit and release, and you would get blocking at worst, not a cycle. The incident description includes one transaction, so the locks overlap.\n\nClarify: whether both updates share one transaction, which endpoints and which entities, whether a trigger writes the other table, and whether the API already retries 1205. Ask if the deadlock started after a new screen called the repositories in a different order.\n\nHypotheses: opposite exclusive-lock order on the two primary keys, a scan on one side because an index is missing so the lock is a page rather than a key, or a trigger on Orders that updates Customers while the other request updates Customers first. RCSI will not be the fix if both statements are writers.\n\nDiagnostics: open the deadlock graph from the system_health extended events session, the xml_deadlock_report. Match the two process input buffers to the EF parameterized updates. Confirm the resources are the Orders key and the Customers key and that each owner is the other's waiter. If you can reproduce, sp_WhoIsActive during the overlap shows the two LCK_M_X waits before SQL Server kills one. I save the graph. It is the artifact the code change has to answer to.\n\nFix: choose a single order, for example Customer then Order, and use it in both endpoints and in any batch job. A stored procedure that updates both in that order is easier to keep honest than two repositories. Keep the transaction to the two updates. Add EF retry for error 1205 with a small limit so a victim is not a user-visible failure, and make the operation idempotent so a retry does not double-charge. If the graph shows page locks, add the seekable index as well, after the order is fixed.\n\nPrevention: a review rule for multi-aggregate transactions, an integration test that runs the two endpoints concurrently and fails on 1205, and an extended events session that alerts on deadlocks involving these two tables. Optimistic concurrency tokens reduce lost updates and do not by themselves impose a lock order when both rows are updated.",
+    "followUps": [
+      "Why does each endpoint need an outer transaction for this deadlock? — Each exclusive lock has to be held until the second update. Separate committed SaveChanges calls release the first lock and do not form a cycle.",
+      "What in the deadlock graph points at EF? — The input buffer shows the parameterized UPDATE text and the application name of the API, with the two keys crossed as owner and waiter.",
+      "Does EnableRetryOnFailure replace the order fix? — No. It replays a victim. The opposite order still deadlocks whenever both endpoints overlap."
+    ]
+  },
+  {
+    "id": "db-047",
+    "topicId": "databases",
+    "order": 47,
+    "title": "PAGEIOLATCH on a checkout read",
+    "prompt": "Checkout reads time out at peak, the wait delta is PAGEIOLATCH_SH, and disk latency looks fine. How do you find the query and prove an index fixed it?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "pageiolatch",
+      "actual-execution-plan",
+      "wait-stats"
+    ],
+    "spokenAnswer": "Low disk latency plus PAGEIOLATCH_SH means the session is reading a lot of pages, not that the disk is slow. I find the statement in Query Store or in the requests DMV, then I read the actual execution plan. I expect a scan of Orders, or a seek that still performs a huge number of key lookups, with actual rows far above the estimate or simply far above what a checkout call should touch. I add the narrow index the predicate needs and I INCLUDE the columns the screen returns. The proof is a new actual plan with a seek, logical reads in the dozens instead of the hundreds of thousands, and the wait delta moving off PAGEIOLATCH. I do not restart the instance. That empties the buffer pool and makes the wait worse.",
+    "explanation": "PAGEIOLATCH_SH is the wait for a data page to be brought into cache for a read. At peak the buffer pool cannot hold a scan of Orders plus the rest of the working set, so every checkout pays physical reads. The disk can still show one or two milliseconds per read. The query is asking for too many of them.\n\nClarify: which checkout call, whether the regression matches a deploy or a data-volume milestone, the wait delta rather than the lifetime total, and the read latency from sys.dm_io_virtual_file_stats. Ask whether a report and the checkout path share this table and this plan.\n\nHypotheses: a missing index forces a clustered scan for a selective customer or status predicate, a noncovering index causes mass key lookups that thrash the cache, or a sniffed plan scans for a parameter that should seek. A cold cache after failover is a short-lived version of the same wait and should decay. If it does not decay, the plan is the problem.\n\nDiagnostics: sample sys.dm_os_wait_stats, then sample again under load. Join sys.dm_exec_requests to the SQL text for sessions waiting on PAGEIOLATCH_SH. Query Store ranks the statement by logical reads and shows the plan that ran at peak. The actual execution plan, from a repro or from Query Store's captured plan, shows the scan or the lookup and the actual row counts. File stats confirm latency is healthy so you do not open a storage ticket.\n\nFix: create the covering index that matches the equality and range columns, online if the table is large, and verify with a second actual execution plan that the scan is gone. Compare logical reads and the duration of the checkout call. Update statistics if the estimate was also wrong, but do not stop at a stats update if there is no usable index.\n\nPrevention: Query Store regressions on logical reads for the checkout queries, a load test with a realistic Orders volume, and an index review when the select list or the filter changes. Keep analytical scans off the OLTP path so they do not evict the checkout pages.",
+    "followUps": [
+      "Why isn't fast storage the fix when latency is already low? — Each read is cheap and there are too many of them. An index that turns the scan into a few page reads removes the wait.",
+      "What plan shape matches this wait? — A clustered scan or a large number of key lookups in the actual execution plan, with logical reads out of proportion to the rows returned.",
+      "Why is a restart harmful here? — It drops the buffer pool, so the next wave of checkout reads physical pages again and PAGEIOLATCH gets worse."
+    ]
+  },
+  {
+    "id": "db-048",
+    "topicId": "databases",
+    "order": 48,
+    "title": "WRITELOG after log autogrowth",
+    "prompt": "Insert latency jumped and the dominant wait is WRITELOG. The error log shows repeated log autogrowth. How do you separate VLFs, disk, and commit frequency?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "writelog",
+      "vlf",
+      "transaction-log"
+    ],
+    "spokenAnswer": "WRITELOG is the commit waiting for a log flush. Autogrowth makes that flush wait on zeroing new log space, and a trail of tiny growths also means a bad VLF layout. I confirm growth events, the VLF count from sys.dm_db_log_info, and log-file stall time. I pre-size the log and grow it once in a large fixed chunk so commits stop paying for file initialization. If the VLF count is already huge I plan a resize, not a shrink-to-zero during peak. If growth is quiet and latency is still high I look at commit frequency and at HADR_SYNC_COMMIT, because a synchronous replica produces a cousin of this symptom. I do not enable delayed durability unless the business accepts losing the last transactions.",
+    "explanation": "A healthy commit waits a short time on WRITELOG because the log manager has to harden the log block. A sudden jump means either the flush itself got slow or something inserted extra work into the flush path. Autogrowth is extra work. The log file cannot use instant file initialization, so each growth zeroes the new region while commits wait.\n\nClarify: whether the wait is WRITELOG or HADR_SYNC_COMMIT, how often the log has grown today, the recovery model, and whether log backups are succeeding. Ask if the insert path is one transaction per row. A synchronous availability group changes the diagnosis even when the error log also shows growth.\n\nHypotheses: repeated autogrowth and too many VLFs, a slow log volume, a commit per row that could have been a batch, or a secondary that is delaying commit. log_reuse_wait_desc of LOG_BACKUP is a related incident: the log cannot truncate, so it grows, so WRITELOG appears, and the root cause is the backup job.\n\nDiagnostics: the error log growth messages and the default trace or extended events for database_file_size_change. sys.dm_db_log_info gives the VLF count and sizes. sys.dm_io_virtual_file_stats on the log file gives stall time per write. sys.dm_os_wait_stats deltas confirm WRITELOG is the live wait and not a leftover. sp_WhoIsActive or sys.dm_exec_requests shows the insert batches that are stuck. I check log_reuse_wait_desc so I do not resize a log that is actually waiting on a broken backup.\n\nFix: if backups are behind, take a log backup and repair the job before anything else. Then size the log to the high-water mark and set a fixed autogrowth of a few hundred megabytes to a gigabyte. If VLF count is in the thousands, schedule a controlled grow to a clean layout. Batch the single-row inserts into a set-based write or a TVP so there is one flush for many rows. Move the log to low-latency storage if the stall time per write stays high after growth stops. Treat delayed durability as an explicit data-loss choice, not as a performance patch.\n\nPrevention: alert on log autogrowth and on log backup failure, a VLF count check after any emergency growth, and no percentage autogrowth on a log file.",
+    "followUps": [
+      "Why does log growth stall commits when data-file growth might not? — Instant file initialization can skip zeroing data files. Log files are always zeroed.",
+      "What wait means a synchronous replica is the delay? — HADR_SYNC_COMMIT. WRITELOG is the local log flush. They are neighbors and they are not the same fix.",
+      "What do you check before you grow the log further? — log_reuse_wait_desc. If it says LOG_BACKUP, a backup is the fix and another growth only postpones a full disk."
+    ]
+  },
+  {
+    "id": "db-049",
+    "topicId": "databases",
+    "order": 49,
+    "title": "Pool timeouts with idle sessions",
+    "prompt": "At peak the API reports pool timeouts within fifteen seconds while SQL CPU stays low and a hundred sessions from the web host are sleeping. How do you find the leak?",
+    "difficulty": "expert",
+    "type": "scenario",
+    "tags": [
+      "sql-server",
+      "connection-pool",
+      "dmvs",
+      "sp-whoisactive"
+    ],
+    "spokenAnswer": "A hundred sleeping sessions and a pool max of a hundred means the client has checked out every connection and is not returning them. I group sys.dm_exec_sessions by host and program, then I look for sleeping sessions whose open transaction count is greater than zero. sp_WhoIsActive shows the last statement and how long the transaction has been open. The pattern I expect is an update followed by an HTTP call before commit, or a DbContext that escaped the request scope. I commit before the remote call and I dispose the context. I do not raise Max Pool Size while those transactions are open, because the next outage is two hundred sleeping sessions and a blocked Orders table.",
+    "explanation": "Pool exhaustion is a client bug with a server-shaped symptom. SQL Server is doing what it was asked: it is holding sessions open because the client has not closed them or has not committed. CPU stays low because the sessions are sleeping, not running queries. The API thread is blocked in Open, waiting for the pool, so users see timeouts even though no query is slow.\n\nClarify: the exact exception text, the Max Pool Size and connection timeout in the string, how many app instances are running, and whether each instance embeds something unique in the connection string. Ask what the request does between its first query and its save. A payment or shipping HTTP call inside a transaction is the hypothesis I lead with.\n\nHypotheses: connections are leaked because the context is not disposed, transactions stay open across an external call, a singleton DbContext is shared, or connection-string fragmentation created many small pools that each look exhausted. A secondary hypothesis is a command that never finishes and truly is active. Sleeping status rules that out for the bulk of the hundred.\n\nDiagnostics: sys.dm_exec_sessions filtered by host_name and program_name, with status, open_transaction_count, and last_request_end_time. Join to sys.dm_exec_requests only for the ones that are actually running. sys.dm_tran_session_transactions and sys.dm_exec_sql_text on the most recent sql handle show what the leaked transaction did. sp_WhoIsActive colors sleeping sessions with open transactions so the chain is obvious, and it shows the blocking if those transactions also hold locks. On the app side I want the ADO.NET pool counters for the same minute. If the app metrics are flat and SQL sessions are high, the leak is real.\n\nFix: move the HTTP call outside the transaction. Use a scoped DbContext and await using on any manually created context. Ship that before you touch the pool size. If a single abandoned request is holding production, killing that session restores the pool slot and you still patch the code. After the fix, session count should sit near the number of concurrent requests, not pinned at the cap.\n\nPrevention: a test that fails when an HttpClient call runs inside a TransactionScope or an EF transaction, metrics on pooled versus active connections, and an alert when sleeping sessions with open transactions from the web tier exceed a small threshold. Document that a healthy pool does have idle connections, so the alert is on open transactions and on pool waits, not on the mere existence of sleeping sessions.",
+    "followUps": [
+      "What session column shows a leaked transaction? — open_transaction_count greater than zero on a sleeping session, with last_request_end_time well in the past.",
+      "Why is SQL CPU a misleading green light? — The sessions are sleeping. The wait is in the client pool, so the server has nothing to run.",
+      "What app change matches this DMV picture? — Commit or dispose before any external HTTP call, and stop sharing one DbContext across requests."
+    ]
+  },
+  {
+    "id": "db-050",
+    "topicId": "databases",
+    "order": 50,
+    "title": "Switch a partition in T-SQL",
+    "prompt": "December's orders were loaded into OrdersStage. Write the check constraint and the SWITCH statement that attach that staging table as partition 12 of Orders.",
+    "difficulty": "expert",
+    "type": "coding",
+    "tags": [
+      "sql-server",
+      "partitioning",
+      "partition-switch",
+      "t-sql"
+    ],
+    "spokenAnswer": "I add a trusted check constraint that bounds OrderDate to December, which is the range of partition 12, and I check it before the switch. The constraint is what lets SQL Server skip a row-by-row validation. SWITCH then repoints the staging table's allocation at partition 12. Partition 12 has to be empty, the indexes have to be aligned, and the tables have to match, including the filegroup of that partition. I run the switch in a short transaction of its own after the load has committed. If a foreign key references Orders, I stop and redesign rather than disabling the key to force the switch through. After a successful switch I drop the staging constraint's table or truncate it on the next cycle, and I verify partition row counts.",
+    "explanation": "Approach: the staging table is non-partitioned, sits on the same filegroup as partition 12, and has the same columns and indexes as Orders. The check constraint proves every staged row belongs in December, which is the boundary defined for partition 12 on the partition function. WITH CHECK ADD makes the constraint trusted. An untrusted NOCHECK constraint is not enough for SWITCH. The ALTER TABLE ... SWITCH statement is metadata. It fails immediately if partition 12 has rows, if an index is not aligned, or if the constraint does not imply the partition range.\n\nI do not wrap the bulk insert and the switch in one long transaction. The insert can run for a long time and does not need a schema lock on the live table. The switch does need a brief schema-modification lock, so I keep it alone. Readers and writers of other months continue, and writers of December block only for the metadata operation if they touch that partition.\n\nThe statement does not copy rows and does not rebuild the clustered index. If the load needed minimal logging, that was a property of the insert into the empty staging heap or clustered index, not of SWITCH. After the switch, statistics on the partitioned table may still reflect the empty partition until you update them. I update statistics for the affected partition or the table so the next query does not plan as if December were empty.\n\nSwitch-out is the purge twin: SWITCH partition 12 to an empty staging table, then truncate the staging table. That is the pattern I recommend instead of DELETE for a whole month, and it has the same alignment and foreign-key prerequisites. I script both directions and I test them on a restored copy before the first production window.",
+    "code": "ALTER TABLE dbo.OrdersStage WITH CHECK\nADD CONSTRAINT CK_OrdersStage_Dec\nCHECK (OrderDate >= '20261201' AND OrderDate < '20270101');\n\nALTER TABLE dbo.OrdersStage\nSWITCH TO dbo.Orders PARTITION 12;",
+    "codeLanguage": "sql",
+    "followUps": [
+      "Why is the check constraint required? — It proves every staged row lies inside partition 12 so SWITCH can stay a metadata move instead of validating each row.",
+      "What fails if partition 12 already has rows? — SWITCH refuses the target because the destination partition must be empty. Load somewhere else or switch the old slice out first.",
+      "Does this copy the December rows into the log? — No. The earlier insert into OrdersStage logged the load. SWITCH only changes which object owns those pages."
+    ]
+  }
+]
